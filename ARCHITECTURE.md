@@ -59,6 +59,8 @@ DB構造、取得元の優先順位、正本、公開ビュー、品質状態、
    計算値が変わった行を保存し、資金フローで対象週から消えたグループは同じトランザクションで除去する。
 9. ファンドの月次レポートは取り込み済みの基準日と照合したPDFのSHA-256を記録する。同じファンドの
    同一PDFを再取得した場合は抽出結果を再利用する。基準日が近似の場合は次回も解析する。
+10. 夜間の監査・修復で確定した価格系列は先に保存する。財務・評価を1回だけ正規化し、その後で
+    未処理の価格系列に依存する指標を更新する。全派生値の保存成功後に系列版を完了として記録する。
 
 ### スクリーニング公開版の契約
 
@@ -148,7 +150,7 @@ J-Quants公式価格の対象外であるTOKYO PRO MARKETを通常のJ-Quants照
 | price_alerts.yml | 毎日7:30 | `python price_alerts.py --migrate --send` | 前営業日の終値で到達した価格リマインダーをLINEへまとめて通知（金曜分は土曜朝） |
 | misc_batch.yml | ~~毎日23:45~~ **一時停止中** | `python edinet_texts.py --all` | EDINET本文ドリップ（`if:false`。財務キャッチアップ中は枠譲渡） |
 | misc_batch.yml | ~~毎日23:45~~ **一時停止中** | `python edinet_segments.py --all` | 事業セグメント時系列（`if:false`。同上） |
-| misc_batch.yml | 毎日**00:30 JST** | `price_pipeline --sync-actions --audit` → `financials_edinet.py` → 正規化モジュール | 権利・価格を先に確定し、EDINET更新後にEPS/BPS→予想→DPS→valuationを同じdigestで再生成 |
+| misc_batch.yml | 毎日**00:30 JST** | `price_pipeline --sync-actions --audit --defer-derived` → `financials_edinet.py` → 正規化モジュール → `price_pipeline --refresh-pending` | 権利・価格を先に確定し、EDINET更新後にEPS/BPS→予想→DPS→valuationを同じdigestで再生成。未処理の価格系列がある場合だけ他の指標を更新 |
 | misc_batch.yml | 5/15/25日 6:00 | `python fund_watch.py` | ファンド月次レポート取込 |
 | misc_batch.yml | 日曜 22:00 | `python youtube_insights.py` | YouTube株動画の週次巡回（Gemini動画理解→構造化→週次サマリー→/youtube→LINE） |
 | misc_batch.yml | 月曜 5:30 | `python youtube_insights.py --weekly-recovery` | 週報の生成/LINE送信漏れを自動救済。`notified_at` により二重通知なし |
@@ -493,7 +495,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 価格 | `price_source_snapshots` | 取得原本・公式文書・移行前の旧系列（圧縮・ハッシュ保存） |
 | 価格 | `corporate_actions` / `corporate_action_history` / `corporate_action_observations` | `action_id`単位の公式権利台帳、改訂履歴、JPX/TDnet/J-Quantsごとの観測原本。同日複数事象を保持 |
 | 価格 | `price_adjustment_state` | 銘柄別の公開版・`action_digest`・価格日・`target_basis_date`・保留理由 |
-| 価格・運用 | `price_official_checks` / `price_sync_state` | J-Quants公式当時値・照合結果・再開位置・共有レート制限。キャッシュ世代は `publication_generation` と `valuation_publication_generation` に分け、後者は最初の評価更新で作成 |
+| 価格・運用 | `price_official_checks` / `price_sync_state` | J-Quants公式当時値・照合結果・再開位置・共有レート制限。キャッシュ世代は `publication_generation` と `valuation_publication_generation` に分ける。`nightly_derived_prices_revision` は夜間の価格依存指標を全件更新できた系列版で、初回の正常完了時に作成 |
 | 価格 | `stock_splits` | 旧CLIとの互換投影。現役の価格判断・通知はcorporate_actionsを使用 |
 | AIファンド | `ai_fund_action_applications` | 保有・未約定注文への権利適用履歴（ai_fund_adjustments。模擬運用の単位を維持） |
 | 価格 | `market_index_prices` | market_indices.py |

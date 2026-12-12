@@ -26,10 +26,8 @@ concurrency:
 jobs:
   batch:
     runs-on: ubuntu-latest
-    # 夜間トリオ（texts→segments→company_profile）を直列実行するため余裕を持たせる。
-    # edinet_texts は解決不能な銘柄を negative cache でスキップするので通常は数分で終わるが、
-    # メタが空の初回のみ全銘柄をフルスキャン（約28分）するため 50 分を確保しておく。
-    timeout-minutes: 50
+    # 価格修復後の指標再計算が必要な夜間便だけ、独立した時間枠を確保する。
+    timeout-minutes: ${{ inputs.job == 'edinet_texts' && 90 || 50 }}
 
     # スクリプトごとにステップを分け、どこで時間がかかったか/失敗したかを一目で分かるようにする。
     # 全スクリプト共通の環境変数はジョブレベルに集約する。
@@ -67,7 +65,7 @@ jobs:
         if: ${{ inputs.job == 'edinet_texts' }}
         continue-on-error: true
         timeout-minutes: 15
-        run: python price_pipeline.py --sync-actions --audit
+        run: python price_pipeline.py --sync-actions --audit --defer-derived
 
       # 週報で使うSDK/API契約だけを本処理前に検証する。依存更新で互換性が壊れた場合、
       # 動画分析やDB更新を始める前に止め、無料枠と実行時間を浪費しない。
@@ -155,6 +153,13 @@ jobs:
       - name: 会社概要・テーマタグ取得
         if: ${{ inputs.job == 'edinet_texts' }}
         run: python company_profile.py
+
+      # 価格監査の時間枠に達した場合も、保存済みの系列版を使って派生指標を更新する。
+      # 財務・評価は正規化済み。独立した会社概要の取得を先に完了させる。
+      - name: 修復済み価格に依存する指標を更新
+        if: ${{ inputs.job == 'edinet_texts' }}
+        timeout-minutes: 45
+        run: python price_pipeline.py --refresh-pending
 
       # YouTube株動画の週次巡回（日曜22時JST）。Gemini動画理解で各動画を構造化し、
       # 全チャンネルを集約した1本の週次レポートを生成 → /youtube で表示・LINE通知

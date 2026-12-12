@@ -540,7 +540,7 @@ def check_integrity() -> dict:
     return {"held": sorted(bad | held)}
 
 
-def refresh_derived() -> None:
+def refresh_derived(*, rebuild_financials: bool = True) -> None:
     """価格再公開後の派生値を更新。通知・AI売買は実行しない。"""
     from fundamentals import recompute_price_metrics
     from compute_price_stats import run as compute_stats
@@ -550,7 +550,8 @@ def refresh_derived() -> None:
     from money_flow import compute as compute_money_flow
     from compute_stats_history import run as snapshot_stats
     from valuation_metrics import refresh_valuation_prices
-    recompute_price_metrics()
+    if rebuild_financials:
+        recompute_price_metrics()
     refresh_valuation_prices()
     compute_stats()
     theoretical()
@@ -559,6 +560,26 @@ def refresh_derived() -> None:
     compute_day()
     compute_money_flow()
     snapshot_stats(latest_only=True)
+
+
+def refresh_pending_derived() -> None:
+    """夜間の財務・評価が完了した後、未処理の価格系列に依存する指標を更新する。"""
+    revision_key = "historical_prices_revision"
+    completed_key = "nightly_derived_prices_revision"
+    with db() as cur:
+        cur.execute("SELECT name,value FROM price_sync_state WHERE name IN (%s,%s)",
+                    (revision_key, completed_key))
+        versions = dict(cur.fetchall())
+    revision = int(versions.get(revision_key) or 0)
+    if revision <= int(versions.get(completed_key) or 0):
+        print("  価格系列の派生指標は更新済みです", flush=True)
+        return
+    refresh_derived(rebuild_financials=False)
+    with db() as cur:
+        cur.execute("""INSERT INTO price_sync_state (name,value) VALUES (%s,%s)
+                       ON DUPLICATE KEY UPDATE value=GREATEST(CAST(value AS UNSIGNED),
+                                                              CAST(VALUES(value) AS UNSIGNED))""",
+                    (completed_key, str(revision)))
 
 
 def main() -> int:
@@ -570,9 +591,14 @@ def main() -> int:
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--refresh", action="store_true", help="価格に依存する派生指標だけを再計算")
+    parser.add_argument("--defer-derived", action="store_true", help="修復後の派生指標更新を後段へ委譲")
+    parser.add_argument("--refresh-pending", action="store_true", help="財務正規化後に未処理の価格派生指標を更新")
     parser.add_argument("--codes", nargs="+")
     args = parser.parse_args()
     ensure_schema()
+    if args.refresh_pending:
+        refresh_pending_derived()
+        return 0
     errors = []
     refreshed = set()
     if args.sync_actions:
@@ -609,7 +635,7 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, default=str), flush=True)
         errors += list(result["errors"].values())
         refreshed.update(result["repaired"])
-    if refreshed or args.refresh:
+    if args.refresh or (refreshed and not args.defer_derived):
         refresh_derived()
     if args.check:
         result = check_integrity()

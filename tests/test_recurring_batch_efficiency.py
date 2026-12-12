@@ -9,6 +9,7 @@ import requests
 import compute_stats_history as history
 import fund_watch
 import money_flow
+import price_pipeline
 import price_store
 import theme_master
 import theme_score
@@ -76,6 +77,35 @@ class ThemeStatsTest(unittest.TestCase):
         with patch.object(theme_score, "bulk_upsert") as save, patch.object(price_store, "bump_generation"):
             self.assertEqual(theme_score._update_derived(conn), 1)
         self.assertEqual(save.call_args.args[3], [(second, 1, 101.0, 1.0, 0.4)])
+
+
+class NightlyDerivedRecoveryTest(unittest.TestCase):
+    def test_reuses_financial_outputs_and_records_a_series_only_after_success(self):
+        for failed in (False, True):
+            with (
+                self.subTest(failed=failed),
+                patch.object(price_pipeline, "db") as db,
+                patch.object(price_pipeline, "refresh_derived") as refresh,
+            ):
+                cur = db.return_value.__enter__.return_value
+                cur.fetchall.return_value = [("historical_prices_revision", "8"), ("nightly_derived_prices_revision", "7")]
+                if failed:
+                    refresh.side_effect = RuntimeError("temporary failure")
+                    with self.assertRaises(RuntimeError):
+                        price_pipeline.refresh_pending_derived()
+                    cur.execute.assert_called_once()
+                else:
+                    price_pipeline.refresh_pending_derived()
+                    self.assertEqual(cur.execute.call_count, 2)
+                    self.assertEqual(cur.execute.call_args.args[1], ("nightly_derived_prices_revision", "8"))
+                refresh.assert_called_once_with(rebuild_financials=False)
+
+    def test_does_not_repeat_the_derived_run_for_a_completed_series(self):
+        with patch.object(price_pipeline, "db") as db, patch.object(price_pipeline, "refresh_derived") as refresh:
+            cur = db.return_value.__enter__.return_value
+            cur.fetchall.return_value = [("historical_prices_revision", "8"), ("nightly_derived_prices_revision", "8")]
+            price_pipeline.refresh_pending_derived()
+        refresh.assert_not_called()
 
 
 class MoneyFlowWriteTest(unittest.TestCase):
