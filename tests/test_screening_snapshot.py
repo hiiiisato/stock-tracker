@@ -2,6 +2,8 @@ import unittest
 import json
 import zlib
 from datetime import date
+from decimal import Decimal
+from unittest.mock import MagicMock
 
 from compute_price_stats import STAT_COLS
 from compute_stats_history import (
@@ -80,6 +82,28 @@ class ScreeningSnapshotTest(unittest.TestCase):
         self.assertTrue(matches_conditions(stocks[0]))
         self.assertEqual(-20, stocks[0]["dev_ma75"])
         self.assertAlmostEqual(5.14, stocks[0]["dev_ma50"], places=2)
+
+    def test_current_change_uses_latest_public_row_and_only_missing_codes_need_history(self):
+        cur = MagicMock()
+        recent = date(2026, 12, 11)
+        codes = ("1111", "2222", "3333", "4444")
+        cur.fetchone.return_value = (recent,)
+        cur.fetchall.side_effect = [
+            [(code, code, 1, *range(1, 19)) for code in codes],
+            [("1111", recent, Decimal("0.625")), ("1111", date(2026, 12, 10), Decimal("8.0")),
+             ("2222", recent, None)],
+            [("3333", Decimal("-2.125"))],
+        ]
+
+        rows = (self._history_row(code=code) for code in codes)
+        stocks = serialize_history_rows(cur, rows, HISTORY_COLS, include_current_supplement=True)
+
+        self.assertEqual([0.625, None, -2.125, None], [stock["change_pct"] for stock in stocks])
+        self.assertEqual((1, 18), (stocks[0]["theo_ratio"], stocks[0]["dps"]))
+        self.assertIn("WHERE date BETWEEN %s AND %s", cur.execute.call_args_list[2].args[0])
+        self.assertEqual((date(2026, 11, 28), recent), cur.execute.call_args_list[2].args[1])
+        self.assertEqual(["3333", "4444"], cur.execute.call_args_list[3].args[1])
+        self.assertEqual(4, cur.execute.call_count)
 
     def test_roe_uses_average_equity_like_stock_page(self):
         latest = {

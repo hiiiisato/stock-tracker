@@ -9,10 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import zlib
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Iterable, Sequence
 
-from config import get_conn
+from config import PRICE_READ_BATCH_CODES, PRICE_REPAIR_DAYS, get_conn
 from financial_metric_engine import FINANCIAL_FORMULA_VERSION
 
 
@@ -42,7 +42,7 @@ SCREENING_CORE_FIELDS = {
 }
 
 _CURRENT_EXTRA_FIELDS = (
-    "change_pct", "theo_ratio", "upside_3y_pct", "theo_pass_all",
+    "theo_ratio", "upside_3y_pct", "theo_pass_all",
     "buyback_recent", "rev_cagr_5y", "profit_cagr_5y", "consec_rev_growth",
     "consec_profit_growth", "consec_div_growth", "roe_5y_avg", "roa_5y_avg",
     "opm_5y_avg", "is_record_profit", "roe_delta_3y", "roe_driver_3y",
@@ -98,7 +98,6 @@ def _stock_metadata(cur, include_current_supplement: bool) -> dict[str, dict[str
 
     cur.execute("""
         SELECT s.code, s.name, s.is_active,
-               lp.change_pct,
                tv.theo_ratio, tv.upside_3y_pct, tv.pass_all,
                (bb.code IS NOT NULL) AS buyback_recent,
                fm.rev_cagr_5y, fm.profit_cagr_5y,
@@ -117,12 +116,6 @@ def _stock_metadata(cur, include_current_supplement: bool) -> dict[str, dict[str
           AND vas.published_version=v.price_version
           AND vas.action_digest=v.action_digest
           AND vas.target_basis_date=v.target_basis_date
-        LEFT JOIN (
-            SELECT dp.code, dp.change_pct
-            FROM price_history dp
-            JOIN (SELECT code, MAX(date) AS max_date FROM price_history GROUP BY code) mx
-              ON dp.code=mx.code AND dp.date=mx.max_date
-        ) lp ON s.code=lp.code
         LEFT JOIN theoretical_values tv ON s.code=tv.code
         LEFT JOIN (
             SELECT DISTINCT code FROM disclosures
@@ -137,27 +130,60 @@ def _stock_metadata(cur, include_current_supplement: bool) -> dict[str, dict[str
         result[r[0]] = {
             "name": r[1] or "",
             "_is_active": bool(r[2]),
-            "change_pct": _float(r[3]),
-            "theo_ratio": _float(r[4]),
-            "upside_3y_pct": _float(r[5]),
-            "theo_pass_all": _int_or_none(r[6]),
-            "buyback_recent": _int_or_none(r[7]),
-            "rev_cagr_5y": _float(r[8]),
-            "profit_cagr_5y": _float(r[9]),
-            "consec_rev_growth": _int_or_none(r[10]),
-            "consec_profit_growth": _int_or_none(r[11]),
-            "consec_div_growth": _int_or_none(r[12]),
-            "roe_5y_avg": _float(r[13]),
-            "roa_5y_avg": _float(r[14]),
-            "opm_5y_avg": _float(r[15]),
-            "is_record_profit": _int_or_none(r[16]),
-            "roe_delta_3y": _float(r[17]),
-            "roe_driver_3y": _int_or_none(r[18]),
-            "eps": _float(r[19]),
-            "bps": _float(r[20]),
-            "dps": _float(r[21]),
+            "theo_ratio": _float(r[3]),
+            "upside_3y_pct": _float(r[4]),
+            "theo_pass_all": _int_or_none(r[5]),
+            "buyback_recent": _int_or_none(r[6]),
+            "rev_cagr_5y": _float(r[7]),
+            "profit_cagr_5y": _float(r[8]),
+            "consec_rev_growth": _int_or_none(r[9]),
+            "consec_profit_growth": _int_or_none(r[10]),
+            "consec_div_growth": _int_or_none(r[11]),
+            "roe_5y_avg": _float(r[12]),
+            "roa_5y_avg": _float(r[13]),
+            "opm_5y_avg": _float(r[14]),
+            "is_record_profit": _int_or_none(r[15]),
+            "roe_delta_3y": _float(r[16]),
+            "roe_driver_3y": _int_or_none(r[17]),
+            "eps": _float(r[18]),
+            "bps": _float(r[19]),
+            "dps": _float(r[20]),
         }
     return result
+
+
+def _latest_price_changes(cur, codes: set[str]) -> dict[str, float | None]:
+    """公開価格の最終行を短い日付範囲から読み、長期無取引銘柄だけ遡る。"""
+    if not codes:
+        return {}
+
+    # 日付の上限だけを元表のインデックスで求め、公開価格を両端のある日付範囲で読む。
+    cur.execute("SELECT date FROM daily_prices ORDER BY date DESC LIMIT 1")
+    row = cur.fetchone()
+    if row is None:
+        return {}
+    latest_date = row[0]
+    start = latest_date - timedelta(days=PRICE_REPAIR_DAYS - 1)
+    cur.execute("SELECT code,date,change_pct FROM price_history WHERE date BETWEEN %s AND %s",
+                (start, latest_date))
+    latest: dict[str, tuple[date, Any]] = {}
+    for code, day, change in cur.fetchall():
+        if code in codes and (code not in latest or day > latest[code][0]):
+            latest[code] = (day, change)
+    changes = {code: _float(change) for code, (_, change) in latest.items()}
+
+    # 当日の変動率がNULLでも、その日の価格自体があれば古い値で補完しない。
+    missing = sorted(codes - changes.keys())
+    for offset in range(0, len(missing), PRICE_READ_BATCH_CODES):
+        batch = missing[offset:offset + PRICE_READ_BATCH_CODES]
+        placeholders = ",".join(["%s"] * len(batch))
+        cur.execute(f"""SELECT code,change_pct FROM (
+                           SELECT code,change_pct,
+                                  ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn
+                           FROM price_history WHERE code IN ({placeholders})
+                       ) ranked WHERE rn=1""", batch)
+        changes.update((code, _float(change)) for code, change in cur.fetchall())
+    return changes
 
 
 def serialize_history_rows(
@@ -170,6 +196,10 @@ def serialize_history_rows(
     """price_stats_historyの行を現在画面・バックテスト共通形式へ変換する。"""
     idx = {column: i for i, column in enumerate(columns)}
     metadata = _stock_metadata(cur, include_current_supplement)
+    changes = {}
+    if include_current_supplement:
+        rows = tuple(rows)
+        changes = _latest_price_changes(cur, {str(row[idx["code"]]) for row in rows} & metadata.keys())
     results: list[dict[str, Any]] = []
 
     for row in rows:
@@ -202,7 +232,7 @@ def serialize_history_rows(
             "debt_to_equity": _float(value("debt_to_equity")),
             "beta": _float(value("beta")),
             "close": close,
-            "change_pct": extra.get("change_pct"),
+            "change_pct": changes.get(code),
             "chg5d": _float(value("chg5d")),
             "chg25d": _float(value("chg25d")),
             "chg75d": _float(value("chg75d")),
