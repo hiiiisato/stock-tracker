@@ -51,6 +51,10 @@ DB構造、取得元の優先順位、正本、公開ビュー、品質状態、
    未確認値を表示・採点するより、理由付きで非公開にする。
 6. 日次再実行、同じ公式文書の再取得、途中失敗後の再開で、原本件数と公開値が不必要に変わらないことを
    テストする。並行実行では古い結果が新しい公開版を巻き戻さないことを保証する。
+7. 価格監査の結果・保留とそのキャッシュ世代は日付単位の同一トランザクションで保存する。
+   `price_sync_state` の価格等の世代とバリュエーションの世代は別行とし、Webは両方を1回で読む。
+   バリュエーションは価格版を保存直前に検証する。一時的なロック競合・接続断では失敗した銘柄群だけを
+   新しいトランザクションで読み直す。
 
 ### スクリーニング公開版の契約
 
@@ -240,7 +244,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 - `price_adjustments.py` — Decimalによる価格・株数係数と基準判定。隣接日の値動きではなく、同日の公式当時値と提供値を比較。価格と出来高を別々に判定し、配当込みadjcloseは使わない。
 - `price_pipeline.py` — 唯一の価格公開経路。台帳変更・分割・取消・失敗時は過去を取り直して再生成。曖昧なものは保留。初回移行は `--migrate` → `--sync-actions --history` → `--check` → `per_share_metrics.py` → `forecast_metrics.py` → `dividend_metrics.py` → `valuation_metrics.py`。価格が実際に不一致の銘柄だけ `--repair --codes ...` する。`--migrate` は旧 `(code,ex_date)` PKに `action_id` をバッフィルする。TiDBのクラスタ化主キーは直接DROPせず、新表へ全件コピーして件数検証後に原子的RENAME、旧表を `corporate_actions_legacy_pk` として保持する。同時に `adj_factor` を `DECIMAL(28,18)` へ拡幅する。旧行と価格原本は削除しない。
 - `price_store.py` — 原本保存・互換マイグレーション・銘柄別の原子的公開。`daily_prices` は当時値と調整済み値を分離して保持し、分析・チャートは **`price_history`**、指標は **`price_stats_current`**、週次指標は **`price_stats_history_current`** を読む。系列再生成時に週次指標・テーマ指数も再計算する。約定再現など当時値が必要な箇所は `raw_price_history` を明示する。WebからDDLは実行しない。
-- `price_verification.py` — J-Quants Freeを12週＋安全余裕1日後に照合。V2のfrom/to・全ページ対応、DBによる全プロセス共通の呼出間隔、処理済み日・不一致の再試行を管理。価格・出来高の調整前後のOHLCV全項目を照合し、429の待機期限も全プロセスで共有する。夜間00:30のmisc_batchが毎日実行。初期移行の参照日は日付指定で全銘柄を取得する。
+- `price_verification.py` — J-Quants Freeを12週＋安全余裕1日後に照合。V2のfrom/to・全ページ対応、DBによる全プロセス共通の呼出間隔、処理済み日・不一致の再試行を管理。価格・出来高の調整前後のOHLCV全項目を照合し、判定結果を一括保存する。429の待機期限も全プロセスで共有する。夜間00:30のmisc_batchが毎日実行。初期移行の参照日は日付指定で全銘柄を取得する。
 - `splits.py` — 既存CLIの互換窓口。旧処理・旧バックフィルは `archive/splits_legacy_2026_07.py` / `archive/split_backfill_legacy_2026_07.py` に保管。
 - `ai_fund_adjustments.py` — 模擬運用の保有株数・取得単価・未約定注文を同じ公式イベントで補正。適用台帳で二重処理を防止し、約定原本・現金は変更しない。端株・ライツ・適用済み情報の訂正は要確認として評価を止める。
 - `dividends.py` — Yahooの権利落ち配当イベント原本。正式DPSの取得元にはせず、TDnet通知の株数基準照合に使う。
@@ -480,7 +484,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 価格 | `price_source_snapshots` | 取得原本・公式文書・移行前の旧系列（圧縮・ハッシュ保存） |
 | 価格 | `corporate_actions` / `corporate_action_history` / `corporate_action_observations` | `action_id`単位の公式権利台帳、改訂履歴、JPX/TDnet/J-Quantsごとの観測原本。同日複数事象を保持 |
 | 価格 | `price_adjustment_state` | 銘柄別の公開版・`action_digest`・価格日・`target_basis_date`・保留理由 |
-| 価格 | `price_official_checks` / `price_sync_state` | J-Quants公式当時値・照合結果・再開位置・共有レート制限 |
+| 価格・運用 | `price_official_checks` / `price_sync_state` | J-Quants公式当時値・照合結果・再開位置・共有レート制限。キャッシュ世代は `publication_generation` と `valuation_publication_generation` に分け、後者は最初の評価更新で作成 |
 | 価格 | `stock_splits` | 旧CLIとの互換投影。現役の価格判断・通知はcorporate_actionsを使用 |
 | AIファンド | `ai_fund_action_applications` | 保有・未約定注文への権利適用履歴（ai_fund_adjustments。模擬運用の単位を維持） |
 | 価格 | `market_index_prices` | market_indices.py |
@@ -535,7 +539,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 - **取得値のcloseを無条件に当時値とみなさない**。旧DBには生値と分割後基準が混在していた。新方式は原本・公式台帳・公開系列を分離し、同日の公式当時値で基準を確認してから保存する。旧方式の「権利落ち日前後の段差検証」は遅延取得時に失敗するため廃止。登録済みでも適用ハッシュが違えば全履歴を再生成する。
 - **Yahooのadjcloseは配当・分配金込み**。価格源にはquoteを使い、公式台帳から分割・併合等だけを調整する。J-QuantsのAdjCにはさらに係数を掛けない。
 - **無料枠より古い分割で基準確認ができない系列**は、取得できる公式当時値の期間＋全権利実施後の直近価格から再構築する。確認できない古い区間は原本に保持し、正常なチャートへ混ぜない。新方式の公開ビューでは未確認行を除外する。
-- **価格公開後の指標・キャッシュ**: 指標にsource_price_versionを保持し、価格と異なる版はprice_stats_currentで除外。キャッシュは価格と派生値の保存完了ごとにDBの公開状態世代を進め、5秒以内に失効する。ブラウザー復帰時もチャートを再取得する。
+- **価格公開後の指標・キャッシュ**: 指標にsource_price_versionを保持し、価格と異なる版はprice_stats_currentで除外。Webは価格等とバリュエーションの公開世代を両方確認し、いずれかが進むと5秒以内にキャッシュを失効させる。ブラウザー復帰時もチャートを再取得する。
 - **TiDB Starterの月間RU上限**: 無料枠を使い切ると新規DB接続が全面拒否される。Webは内部情報を含む500ではなくメンテナンス503を返し、`/health` は `DB_QUOTA_EXHAUSTED` を返す。Renderのデプロイ判定はDB非依存の `/health/live` を使い、障害中も修正版を配信可能にする。日次の価格追随で全件財務JOINを繰り返さず、自動リトライは利用枠エラーを再実行しない。完全再生成は00:30の正規化バッチまたは明示修復に限定する。
 - **financialsに未来日付の期が入っている**（会社予想）。実績として使う時は `period_end <= CURDATE()` で除外
 - **財務の部分行を通常UPSERTしない**。Yahooは同一年度の一部項目だけを返すため、NULLまで上書きするとTDnet/EDINET値が消える。

@@ -1,7 +1,7 @@
 """J-Quants Freeの12週遅延データによる、再開可能な価格の公式照合。"""
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import time
 
@@ -12,7 +12,7 @@ from config import (db, bulk_upsert, JQUANTS_BASE_URL, JQUANTS_HEADERS,
                     PRICE_JQUANTS_DELAY_DAYS, PRICE_JQUANTS_REQUEST_INTERVAL,
                     PRICE_JQUANTS_AUDIT_DATES, PRICE_JQUANTS_BACKOFF_SECONDS)
 from price_adjustments import Action, matches, number
-from price_store import ensure_schema, hold, put_action, snapshot
+from price_store import bump_generation, ensure_schema, hold, put_action, snapshot
 
 def reserve_request_slot() -> None:
     """別プロセス・日次/夜間便も含めFreeの呼出間隔を共有する。"""
@@ -161,7 +161,7 @@ def audit_date(target: date, *, refetch: bool = True) -> dict:
         if not bars:
             raise RuntimeError(f"{target}: 公式価格が0件でした。照合済みにはしません")
         remember_bars(bars)
-    bad = []
+    bad: dict[str, str] = {}
     with db() as cur:
         cur.execute("""SELECT p.code,p.open,p.high,p.low,p.close,p.volume,
                               CASE WHEN p.price_basis='raw' THEN p.adj_close ELSE p.close END,
@@ -177,6 +177,8 @@ def audit_date(target: date, *, refetch: bool = True) -> dict:
         records = cur.fetchall()
         if not records:
             raise RuntimeError(f"{target}: 照合対象が0件でした。照合済みにはしません")
+        checks = []
+        checked_at = datetime.now(timezone.utc).replace(tzinfo=None)
         for code, op, hi, lo, cl, vo, adj, aop, ahi, alo, avo, qo, qh, ql, qc, qv, qa, qao, qah, qal, qav in records:
             differences = ["no_trade"] if qc is None and cl is not None else []
             for name, actual, expected in (("open", op, qo), ("high", hi, qh), ("low", lo, ql), ("close", cl, qc)):
@@ -193,17 +195,20 @@ def audit_date(target: date, *, refetch: bool = True) -> dict:
             if qav is not None and (avo is None or not matches(avo,qav,Decimal("0.00001"),Decimal("1"))):
                 differences.append("adjusted_volume")
             error = "公式値との不一致: " + ",".join(differences) if differences else None
-            cur.execute("UPDATE price_official_checks SET status=%s,error=%s,checked_at=CURRENT_TIMESTAMP WHERE code=%s AND date=%s",
-                        ("mismatch" if error else "matched", error, code, target))
+            checks.append((code, target, "mismatch" if error else "matched", error, checked_at))
             if error:
-                bad.append(code)
-                hold(code, f"{target} {error}", cur)
-        cur.execute("""INSERT INTO price_sync_state (name,value,error) VALUES (%s,%s,NULL)
+                bad[code] = error
+        check_columns = ["code", "date", "status", "error", "checked_at"]
+        bulk_upsert(cur, "price_official_checks", check_columns, checks, update_cols=check_columns[2:])
+        for code, error in sorted(bad.items()):
+            hold(code, f"{target} {error}", cur, bump_publication=False)
+        cur.execute("""INSERT INTO price_sync_state (name,value,error) VALUES (%s,%s,%s)
                        ON DUPLICATE KEY UPDATE value=VALUES(value),error=VALUES(error),checked_at=CURRENT_TIMESTAMP""",
-                    (f"jquants_date:{target}", str(len(records))))
-        cur.execute("UPDATE price_sync_state SET error=%s WHERE name=%s",
-                    (f"{len(bad)}銘柄が不一致" if bad else None, f"jquants_date:{target}"))
-    return {"date": str(target), "checked": len(records), "mismatches": bad}
+                    (f"jquants_date:{target}", str(len(records)), f"{len(bad)}銘柄が不一致" if bad else None))
+        # 共有行を照合途中でロックしない。保留状態と同じcommitで日付ごとに一度だけ進める。
+        if bad:
+            bump_generation(cur)
+    return {"date": str(target), "checked": len(records), "mismatches": sorted(bad)}
 
 
 def run_audit(max_dates: int = PRICE_JQUANTS_AUDIT_DATES) -> dict:

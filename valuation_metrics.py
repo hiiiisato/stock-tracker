@@ -3,16 +3,21 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Iterable
+import time
+from typing import Callable, Iterable, TypeVar
+
+from pymysql.err import InterfaceError, OperationalError
 
 from batch_dates import jst_today
 from config import bulk_upsert, db
 from per_share_metrics import SHARE_BASIS_TOLERANCE
-from price_store import bump_generation
+from price_adjustments import StalePublication
+from price_store import VALUATION_GENERATION, bump_generation
 
 
 CALCULATION_VERSION = "2"
 BATCH_CODES = 250
+_T = TypeVar("_T")
 
 
 def _decimal(value) -> Decimal | None:
@@ -72,27 +77,43 @@ def _where_codes(requested: list[str], prefix: str = "") -> tuple[str, list[str]
     return f" AND {prefix}code IN (" + ",".join(["%s"] * len(requested)) + ")", requested
 
 
+def _retry_write(operation: Callable[[], _T], label: str) -> _T:
+    """一時的な競合・切断では、新しいトランザクションで同じ対象を読み直す。"""
+    for delay in (1, 2):
+        try:
+            return operation()
+        except StalePublication:
+            reason = "価格公開版が変更されました"
+        except (OperationalError, InterfaceError) as error:
+            if not error.args or error.args[0] not in (0, 1205, 1213, 2006, 2013):
+                raise
+            reason = f"一時的なDBエラー ({error.args[0]})"
+        print(f"[バリュエーション] {label}: {reason}。{delay}秒後に再試行", flush=True)
+        time.sleep(delay)
+    return operation()
+
+
 def rebuild_valuation_metrics(codes: Iterable[str] | None = None, *, basis_date: date | None = None) -> int:
     target = basis_date or jst_today()
-    if codes is None:
-        with db() as cur:
-            ensure_schema(cur)
+    requested = sorted({str(c).strip().upper() for c in (codes or []) if str(c).strip()})
+    with db() as cur:
+        ensure_schema(cur)
+        if not requested:
             cur.execute("""SELECT code FROM price_adjustment_state
                            WHERE status IN ('published','audit_due')
                              AND action_digest IS NOT NULL
                              AND target_basis_date IS NOT NULL
                            ORDER BY code""")
-            all_codes = [row[0] for row in cur.fetchall()]
-        return sum(rebuild_valuation_metrics(
-            all_codes[start:start + BATCH_CODES], basis_date=target
-        ) for start in range(0, len(all_codes), BATCH_CODES))
-    requested = sorted({str(c).strip().upper() for c in (codes or []) if str(c).strip()})
-    if len(requested) > BATCH_CODES:
-        return sum(rebuild_valuation_metrics(
-            requested[start:start + BATCH_CODES], basis_date=target
-        ) for start in range(0, len(requested), BATCH_CODES))
+            requested = [row[0] for row in cur.fetchall()]
+    completed = 0
+    for start in range(0, len(requested), BATCH_CODES):
+        batch = requested[start:start + BATCH_CODES]
+        completed += _retry_write(lambda: _rebuild_batch(batch, target), f"{batch[0]}〜{batch[-1]}")
+    return completed
+
+
+def _rebuild_batch(requested: list[str], target: date) -> int:
     with db() as cur:
-        ensure_schema(cur)
         condition, params = _where_codes(requested, "s.")
         cur.execute("""SELECT s.code,s.price_date,s.target_basis_date,s.published_version,
                               s.action_digest,p.close,sf.shares_outstanding,sf.updated_at
@@ -158,7 +179,6 @@ def rebuild_valuation_metrics(codes: Iterable[str] | None = None, *, basis_date:
         dividends = {(c, kind): (value, refs) for c, kind, value, refs in cur.fetchall()}
 
         rows = []
-        compatibility = []
         state_rows = []
         now = datetime.now()
         for code, price_date, target_basis, price_version, digest, price, shares, shares_observed in bases:
@@ -204,7 +224,6 @@ def rebuild_valuation_metrics(codes: Iterable[str] | None = None, *, basis_date:
                 eps_fact,bps_fact,forecast_id,str(forecast_refs)[:255] if forecast_refs else None,
                 quality,",".join(reasons) or None,CALCULATION_VERSION,now,
             ))
-            compatibility.append((market_cap,per_actual,pbr,div_yield,code))
             state_rows.append((code,"valuation",digest,digest,"complete",None,None,now))
         columns = ["code","price_date","target_basis_date","price_version","action_digest","price",
                    "eps_latest_annual","eps_ttm","eps_company_forecast","bps_latest",
@@ -213,16 +232,24 @@ def rebuild_valuation_metrics(codes: Iterable[str] | None = None, *, basis_date:
                    "per_latest_annual","per_ttm","per_forecast","pbr","div_yield","market_cap",
                    "eps_fact_id","bps_fact_id","forecast_metric_id","dividend_source_ref",
                    "quality_status","quality_reason","calculation_version","calculated_at"]
+        # 計算中に価格版や権利digestが進んでいたら、古い派生値を保存せず読み直す。
+        cur.execute(f"""SELECT code,price_date,target_basis_date,published_version,action_digest
+                        FROM price_adjustment_state
+                        WHERE code IN ({ph}) AND status IN ('published','audit_due')
+                        ORDER BY code FOR UPDATE""", target_codes)
+        if set(cur.fetchall()) != {row[:5] for row in bases}:
+            raise StalePublication("バリュエーションの計算中に価格公開版が更新されました")
         bulk_upsert(cur,"valuation_metrics_current",columns,rows,update_cols=columns[1:])
         # 移行期間の旧画面も、不整合なYahoo/旧予想DPSを読まないよう同値を投影する。
-        cur.executemany("""UPDATE stock_fundamentals
-                           SET market_cap=%s,per=%s,pbr=%s,div_yield=%s
-                           WHERE code=%s""", compatibility)
+        cur.execute(f"""UPDATE stock_fundamentals sf JOIN valuation_metrics_current v ON v.code=sf.code
+                        SET sf.market_cap=v.market_cap,sf.per=v.per_latest_annual,
+                            sf.pbr=v.pbr,sf.div_yield=v.div_yield
+                        WHERE sf.code IN ({ph})""", target_codes)
         bulk_upsert(cur,"corporate_action_projection_state",
                     ["code","consumer","required_digest","completed_digest","status",
                      "not_before","last_error","updated_at"],state_rows)
-        # 価格以外の派生値更新でも、Web全ワーカーの1時間キャッシュを同時に失効させる。
-        bump_generation(cur)
+        # 価格監査とは別の行を、評価の公開と同じcommitで更新する。
+        bump_generation(cur, VALUATION_GENERATION)
         return len(rows)
 
 
@@ -232,6 +259,12 @@ def refresh_valuation_prices(codes: Iterable[str] | None = None) -> int:
     権利digestが変わった銘柄と未作成銘柄だけは、正規化入力から完全再生成する。
     """
     requested = sorted({str(c).strip().upper() for c in (codes or []) if str(c).strip()})
+    refreshed, rebuild_codes = _retry_write(lambda: _refresh_prices(requested), "価格版の追随")
+    rebuilt = rebuild_valuation_metrics(rebuild_codes) if rebuild_codes else 0
+    return refreshed + rebuilt
+
+
+def _refresh_prices(requested: list[str]) -> tuple[int, list[str]]:
     condition, params = _where_codes(requested, "s.")
     now = datetime.now()
     with db() as cur:
@@ -282,9 +315,8 @@ def refresh_valuation_prices(codes: Iterable[str] | None = None) -> int:
         )
         rebuild_codes = [row[0] for row in cur.fetchall()]
         if refreshed:
-            bump_generation(cur)
-    rebuilt = rebuild_valuation_metrics(rebuild_codes) if rebuild_codes else 0
-    return refreshed + rebuilt
+            bump_generation(cur, VALUATION_GENERATION)
+        return refreshed, rebuild_codes
 
 
 def main() -> None:

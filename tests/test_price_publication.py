@@ -70,7 +70,7 @@ class PublicationTest(unittest.TestCase):
             published_version TEXT,price_date DATE,basis TEXT,error TEXT,updated_at DATETIME,source_observed_at DATETIME,series_revision TEXT,published_from DATE);
           CREATE TABLE price_official_checks (code TEXT,date DATE,open DECIMAL,high DECIMAL,low DECIMAL,close DECIMAL,volume INT,
             official_adj_close DECIMAL,official_adj_open DECIMAL,official_adj_high DECIMAL,official_adj_low DECIMAL,official_adj_volume DECIMAL,
-            status TEXT,error TEXT,checked_at DATETIME,reference_basis_date DATE);
+            status TEXT,error TEXT,checked_at DATETIME,reference_basis_date DATE,PRIMARY KEY (code,date));
           CREATE TABLE price_sync_state (name TEXT PRIMARY KEY,value TEXT,error TEXT,checked_at DATETIME);
           CREATE VIEW price_history AS SELECT p.id,p.code,p.date,p.adj_open AS open,p.adj_high AS high,
             p.adj_low AS low,p.adj_close AS close,p.adj_volume AS volume,p.adj_close AS adj_close FROM daily_prices p
@@ -210,6 +210,25 @@ class PublicationTest(unittest.TestCase):
             result=verification.audit_date(date(2026,9,28),refetch=False)
         self.assertEqual(result["mismatches"],["285A"])
         self.assertIn("adjusted_high",store.state_for("285A")["error"])
+
+    def test_official_audit_preserves_reference_values_and_bumps_once_for_multiple_holds(self):
+        target = date(2026, 9, 28)
+        for code, official_close in (("1001", 95), ("1002", 105), ("1003", 100)):
+            self.conn.execute("""INSERT INTO daily_prices (code,date,close) VALUES (?,?,100)""", (code, target))
+            self.conn.execute("""INSERT INTO price_official_checks (code,date,close) VALUES (?,?,?)""",
+                              (code, target, official_close))
+        self.conn.commit()
+        with patch.object(verification, "db", self.db), patch.object(verification, "free_cutoff", return_value=self.basis):
+            result = verification.audit_date(target, refetch=False)
+        self.assertEqual(result, {"date": str(target), "checked": 3, "mismatches": ["1001", "1002"]})
+        self.assertEqual(
+            self.conn.execute("SELECT code,close,status FROM price_official_checks ORDER BY code").fetchall(),
+            [("1001", D(95), "mismatch"), ("1002", D(105), "mismatch"), ("1003", D(100), "matched")],
+        )
+        states = dict(self.conn.execute("SELECT name,value FROM price_sync_state"))
+        self.assertEqual(states, {"jquants_date:2026-09-28": "3", store.PUBLICATION_GENERATION: "1"})
+        self.assertEqual(self.conn.execute("SELECT code FROM price_adjustment_state ORDER BY code").fetchall(),
+                         [("1001",), ("1002",)])
 
 
 class OfficialFetchTest(unittest.TestCase):

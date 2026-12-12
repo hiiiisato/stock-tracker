@@ -515,11 +515,15 @@ def check_integrity() -> dict:
         for code, digest in cur.fetchall():
             if digest != actions_digest(actions.get(code, []), jst_today()):
                 bad.append(code)
-        for code in set(bad):
-            hold(code, "分割台帳と公開価格の係数が一致しません。再生成待ちです", cur)
+        failed_codes = set(bad)
+        for code in sorted(failed_codes):
+            hold(code, "分割台帳と公開価格の係数が一致しません。再生成待ちです", cur,
+                 bump_publication=False)
         cur.execute("SELECT code FROM price_adjustment_state WHERE status=%s", ("held",))
-        bad.extend(r[0] for r in cur.fetchall())
-    return {"held": sorted(set(bad))}
+        held = {r[0] for r in cur.fetchall()}
+        if failed_codes:
+            bump_generation(cur)
+    return {"held": sorted(failed_codes | held)}
 
 
 def refresh_derived() -> None:

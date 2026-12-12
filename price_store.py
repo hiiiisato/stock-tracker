@@ -21,6 +21,8 @@ from price_adjustments import (Action, PriceBasisError, StalePublication, action
 
 _ready = False
 _generation_cache = (0.0, None)
+PUBLICATION_GENERATION = "publication_generation"
+VALUATION_GENERATION = "valuation_publication_generation"
 
 
 class PricePublicationHeld(RuntimeError):
@@ -545,19 +547,21 @@ def put_action(action: Action, *, correction: bool = False) -> bool:
     return True
 
 
-def hold(code: str, message: str, cur=None, *, attempted: bool = False) -> None:
+def hold(code: str, message: str, cur=None, *, attempted: bool = False,
+         bump_publication: bool = True) -> None:
     if cur is None:
         with db() as own:
-            return hold(code, message, own, attempted=attempted)
+            return hold(code, message, own, attempted=attempted, bump_publication=bump_publication)
     bulk_upsert(cur, "price_adjustment_state", ["code", "status", "error", "updated_at"],
                 [(code, "held", message[:4000], datetime.now(timezone.utc).replace(tzinfo=None))])
     if not hasattr(cur, "cur"):  # SQLite互換テストは旧最小スキーマ。
         bulk_upsert(cur, "corporate_action_projection_state",
                     ["code","consumer","status","last_error","updated_at"],
                     [(code,"price","pending",message[:4000],datetime.now(timezone.utc).replace(tzinfo=None))])
-    bump_generation(cur)
     if attempted:
         cur.execute("UPDATE price_adjustment_state SET last_attempt_at=UTC_TIMESTAMP() WHERE code=%s", (code,))
+    if bump_publication:
+        bump_generation(cur)
 
 
 def lock_code(cur, code: str) -> None:
@@ -567,7 +571,7 @@ def lock_code(cur, code: str) -> None:
     cur.fetchone()
 
 
-def bump_generation(cur, name: str = "publication_generation") -> None:
+def bump_generation(cur, name: str = PUBLICATION_GENERATION) -> None:
     # 公開トランザクションと同時に単調増加。ハッシュ和の衝突へ依存しない。
     cur.execute("""INSERT INTO price_sync_state (name,value) VALUES (%s,%s)
                    ON DUPLICATE KEY UPDATE value=CAST(value AS UNSIGNED)+1""",
@@ -685,7 +689,9 @@ def publication_generation() -> str:
     if _generation_cache[1] is not None and now - _generation_cache[0] < 5:
         return _generation_cache[1]
     with db() as cur:
-        cur.execute("SELECT value FROM price_sync_state WHERE name=%s", ("publication_generation",))
-        generation = str(cur.fetchone() or ("initial",))
+        names = (PUBLICATION_GENERATION, VALUATION_GENERATION)
+        cur.execute("SELECT name,value FROM price_sync_state WHERE name IN (%s,%s)", names)
+        values = dict(cur.fetchall())
+        generation = str(tuple(values.get(name) for name in names))
     _generation_cache = (now, generation)
     return generation
