@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import app
 import price_store as store
 import price_verification as verification
-from price_pipeline import _with_official_values
+from price_pipeline import _with_official_values, check_integrity
 from corporate_actions import parse_monthly_pdf, parse_disclosure_ratio, resolve_disclosures
 from price_adjustments import Action, PriceBasisError, StalePublication, normalize
 
@@ -229,6 +229,18 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(states, {"jquants_date:2026-09-28": "3", store.PUBLICATION_GENERATION: "1"})
         self.assertEqual(self.conn.execute("SELECT code FROM price_adjustment_state ORDER BY code").fetchall(),
                          [("1001",), ("1002",)])
+
+    def test_integrity_checks_null_prices_and_split_adjusted_series(self):
+        self.publish()
+        self.conn.execute("UPDATE daily_prices SET adj_high=20000 WHERE code='285A' AND date='2026-09-28'")
+        self.conn.execute("""INSERT INTO daily_prices (code,date,close,adj_close,open,adj_open,price_basis)
+                             VALUES ('1001','2026-09-28',100,100,100,NULL,'raw'),
+                                    ('1002','2026-09-28',100,100,NULL,NULL,'raw'),
+                                    ('1003','2026-09-28',100,NULL,NULL,NULL,'raw')""")
+        self.conn.commit()
+        with patch("price_pipeline.db", self.db), patch("price_pipeline.ensure_schema"), \
+             patch("price_pipeline.jst_today", return_value=self.basis):
+            self.assertEqual(check_integrity()["held"], ["1001", "1003", "285A"])
 
 
 class OfficialFetchTest(unittest.TestCase):

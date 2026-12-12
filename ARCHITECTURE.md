@@ -248,6 +248,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 - `price_adjustments.py` — Decimalによる価格・株数係数と基準判定。隣接日の値動きではなく、同日の公式当時値と提供値を比較。価格と出来高を別々に判定し、配当込みadjcloseは使わない。
 - `price_pipeline.py` — 唯一の価格公開経路。台帳変更・分割・取消・失敗時は過去を取り直して再生成。曖昧なものは保留。初回移行は `--migrate` → `--sync-actions --history` → `--check` → `per_share_metrics.py` → `forecast_metrics.py` → `dividend_metrics.py` → `valuation_metrics.py`。価格が実際に不一致の銘柄だけ `--repair --codes ...` する。`--migrate` は旧 `(code,ex_date)` PKに `action_id` をバッフィルする。TiDBのクラスタ化主キーは直接DROPせず、新表へ全件コピーして件数検証後に原子的RENAME、旧表を `corporate_actions_legacy_pk` として保持する。同時に `adj_factor` を `DECIMAL(28,18)` へ拡幅する。旧行と価格原本は削除しない。
 - `price_store.py` — 原本保存・互換マイグレーション・銘柄別の原子的公開。`daily_prices` は当時値と調整済み値を分離して保持し、分析・チャートは **`price_history`**、指標は **`price_stats_current`**、週次指標は **`price_stats_history_current`** を読む。系列再生成時に週次指標・テーマ指数も再計算する。約定再現など当時値が必要な箇所は `raw_price_history` を明示する。WebからDDLは実行しない。
+- 全期間の価格整合性検査は、実施済み権利の係数を適用する銘柄だけをPythonへ読み込む。係数が1の銘柄はDB内で全行を同じ許容差で検査し、保留対象コードを返す。
 - `price_verification.py` — J-Quants Freeを12週＋安全余裕1日後に照合。V2のfrom/to・全ページ対応、DBによる全プロセス共通の呼出間隔、処理済み日・不一致の再試行を管理。価格・出来高の調整前後のOHLCV全項目を照合し、判定結果を一括保存する。429の待機期限も全プロセスで共有する。夜間00:30のmisc_batchが毎日実行。初期移行の参照日は日付指定で全銘柄を取得する。
 - `splits.py` — 既存CLIの互換窓口。旧処理・旧バックフィルは `archive/splits_legacy_2026_07.py` / `archive/split_backfill_legacy_2026_07.py` に保管。
 - `ai_fund_adjustments.py` — 模擬運用の保有株数・取得単価・未約定注文を同じ公式イベントで補正。適用台帳で二重処理を防止し、約定原本・現金は変更しない。端株・ライツ・適用済み情報の訂正は要確認として評価を止める。

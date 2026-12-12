@@ -494,36 +494,50 @@ def repair_codes(codes: list[str] | None = None, *, max_workers: int = 4) -> dic
 def check_integrity() -> dict:
     """調整の過不足を数式で検査。大きな日次騰落そのものは異常と認定しない。"""
     ensure_schema()
-    bad = []
-    actions = load_actions()
+    as_of = jst_today()
+    price_tolerance = Decimal("0.06")
+    volume_tolerance = Decimal(1)
     with db() as cur:
+        actions = load_actions(cur)
+        adjusted_codes = sorted(code for code, events in actions.items()
+                                if any(a.ex_date <= as_of and a.status != "cancelled" for a in events))
+        # 権利係数が常に1の銘柄はDB内で同じ許容差を確認し、不一致コードだけを受け取る。
+        excluded = " AND code NOT IN (" + ",".join(["%s"] * len(adjusted_codes)) + ")" if adjusted_codes else ""
+        cur.execute("""SELECT DISTINCT code FROM daily_prices WHERE price_basis=%s
+                       AND (close IS NULL OR adj_close IS NULL OR ABS(close-adj_close)>%s
+                         OR (open IS NULL)<>(adj_open IS NULL) OR ABS(open-adj_open)>%s
+                         OR (high IS NULL)<>(adj_high IS NULL) OR ABS(high-adj_high)>%s
+                         OR (low IS NULL)<>(adj_low IS NULL) OR ABS(low-adj_low)>%s
+                         OR (volume IS NULL)<>(adj_volume IS NULL)
+                         OR ABS(CAST(volume AS DECIMAL(28,4))-adj_volume)>%s)""" + excluded,
+                    ["raw", *([price_tolerance] * 4), volume_tolerance, *adjusted_codes])
+        bad = {r[0] for r in cur.fetchall()}
         for code, dt, raw, adj, op,hi,lo,vo,aop,ahi,alo,avo in iter_price_rows(cur,
             ("code","date","close","adj_close","open","high","low","volume","adj_open","adj_high","adj_low","adj_volume"),
-            source="daily_prices",positive_only=False):
+            codes=adjusted_codes,source="daily_prices",positive_only=False):
             try:
-                pf, vf = factors(dt, actions.get(code, []), jst_today())
-                if raw is None or adj is None or abs(raw * pf - adj) > Decimal("0.06"):
-                    bad.append(code)
+                pf, vf = factors(dt, actions[code], as_of)
+                if raw is None or adj is None or abs(raw * pf - adj) > price_tolerance:
+                    bad.add(code)
                 for original,adjusted in ((op,aop),(hi,ahi),(lo,alo)):
-                    if (original is None) != (adjusted is None) or original is not None and abs(original*pf-adjusted)>Decimal("0.06"):
-                        bad.append(code)
-                if (vo is None) != (avo is None) or vo is not None and abs(Decimal(vo)*vf-avo)>Decimal(1):
-                    bad.append(code)
+                    if (original is None) != (adjusted is None) or original is not None and abs(original*pf-adjusted)>price_tolerance:
+                        bad.add(code)
+                if (vo is None) != (avo is None) or vo is not None and abs(Decimal(vo)*vf-avo)>volume_tolerance:
+                    bad.add(code)
             except PriceBasisError:
-                bad.append(code)
+                bad.add(code)
         cur.execute("""SELECT code,action_digest FROM price_adjustment_state WHERE status=%s""", ("published",))
         for code, digest in cur.fetchall():
-            if digest != actions_digest(actions.get(code, []), jst_today()):
-                bad.append(code)
-        failed_codes = set(bad)
-        for code in sorted(failed_codes):
+            if digest != actions_digest(actions.get(code, []), as_of):
+                bad.add(code)
+        for code in sorted(bad):
             hold(code, "分割台帳と公開価格の係数が一致しません。再生成待ちです", cur,
                  bump_publication=False)
         cur.execute("SELECT code FROM price_adjustment_state WHERE status=%s", ("held",))
         held = {r[0] for r in cur.fetchall()}
-        if failed_codes:
+        if bad:
             bump_generation(cur)
-    return {"held": sorted(failed_codes | held)}
+    return {"held": sorted(bad | held)}
 
 
 def refresh_derived() -> None:
