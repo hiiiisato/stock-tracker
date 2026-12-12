@@ -17,6 +17,7 @@ from __future__ import annotations
 import sys
 import bisect
 import time
+from itertools import chain
 from datetime import date, timedelta
 from collections import defaultdict
 
@@ -30,6 +31,9 @@ from financial_metric_engine import (
 
 LAG_DAYS = 45                       # 決算期末→公開とみなすまでのラグ（先読み対策）
 SNAPSHOT_START = date(2024, 11, 1)  # MA200/スロープが揃う最古週（daily_prices は 2024-01〜）
+PRICE_INPUT_START = date(2023, 6, 1)
+PRICE_LOOKBACK_DAYS = 500
+RECENT_SNAPSHOT_DAYS = 10
 NIKKEI_SYMBOL = "^N225"
 
 # STAT_COLS に無い、追加のファンダ列（stock_fundamentals 相当を PIT 再構成）
@@ -61,18 +65,17 @@ def _ensure_table():
     cur.execute("CREATE TABLE IF NOT EXISTS price_stats_history (\n  " +
                 ",\n  ".join(col_defs) + "\n)")
     # 既存テーブルへの後付けカラム追加（STAT_COLS/EXTRA_COLS 追加時のマイグレーション。例: fscore）
-    for c in STAT_COLS + EXTRA_COLS:
-        typedef = "TINYINT" if c in _FLAG_COLS else ("BIGINT" if c == "market_cap" else "DECIMAL(18,4)")
-        try:
-            cur.execute(f"ALTER TABLE price_stats_history ADD COLUMN {c} {typedef}")
-        except Exception:
-            pass  # 既存カラムは無視
     cur.execute("SHOW COLUMNS FROM price_stats_history")
     existing_columns = {r[0] for r in cur.fetchall()}
+    for c in STAT_COLS + EXTRA_COLS:
+        if c in existing_columns:
+            continue
+        typedef = "TINYINT" if c in _FLAG_COLS else ("BIGINT" if c == "market_cap" else "DECIMAL(18,4)")
+        cur.execute(f"ALTER TABLE price_stats_history ADD COLUMN IF NOT EXISTS {c} {typedef}")
     if "source_series_revision" not in existing_columns:
-        cur.execute("ALTER TABLE price_stats_history ADD COLUMN source_series_revision CHAR(64) NULL")
+        cur.execute("ALTER TABLE price_stats_history ADD COLUMN IF NOT EXISTS source_series_revision CHAR(64) NULL")
     if "financial_formula_version" not in existing_columns:
-        cur.execute("ALTER TABLE price_stats_history ADD COLUMN financial_formula_version VARCHAR(32) NULL")
+        cur.execute("ALTER TABLE price_stats_history ADD COLUMN IF NOT EXISTS financial_formula_version VARCHAR(32) NULL")
     cur.execute("""CREATE OR REPLACE VIEW price_stats_history_current AS
         SELECT h.* FROM price_stats_history h LEFT JOIN price_adjustment_state s ON s.code=h.code
         WHERE s.status IS NULL OR s.status='legacy'
@@ -90,15 +93,16 @@ def _ensure_table():
 
 # ─── データ一括ロード ─────────────────────────────────────────────────────────
 
-def _load_all():
+def _load_all(cur, price_since: date, rebuild_codes: set[str]):
     """daily_prices / financials / dividends / shares / 指数 / market を一括ロード。"""
-    conn = get_conn(); cur = conn.cursor()
-
     print("  daily_prices ロード中...")
     from price_store import iter_price_rows
+    columns = ("code", "date", "close", "high", "low", "volume", "raw_close", "raw_volume")
+    older_prices = (iter_price_rows(cur, columns, since=PRICE_INPUT_START, before=price_since,
+                                    codes=sorted(rebuild_codes)) if price_since > PRICE_INPUT_START else ())
+    recent_prices = iter_price_rows(cur, columns, since=price_since)
     prices = defaultdict(list)
-    for code, dt, adj, hi, lo, vol, raw, raw_volume in iter_price_rows(
-            cur,("code","date","close","high","low","volume","raw_close","raw_volume"),since="2023-06-01"):
+    for code, dt, adj, hi, lo, vol, raw, raw_volume in chain(older_prices, recent_prices):
         prices[code].append((dt, float(adj), float(hi or adj), float(lo or adj),
                              float(vol or 0), float(raw or adj), int(raw_volume or 0)))
 
@@ -162,7 +166,6 @@ def _load_all():
     cur.execute("SELECT date, close FROM market_index_prices WHERE symbol=%s AND close IS NOT NULL ORDER BY date", (NIKKEI_SYMBOL,))
     nk = [(r[0], float(r[1])) for r in cur.fetchall()]
 
-    cur.close(); conn.close()
     return prices, annuals, quarters, divs, shares, nk, market
 
 
@@ -226,9 +229,9 @@ def _finalize_sync_state(rebuild_codes, revisions, formula_state_pending) -> Non
 
 # ─── 週次スナップショット日の決定 ────────────────────────────────────────────
 
-def _weekly_snapshot_dates(prices, start, end):
+def _weekly_snapshot_dates(prices, start, end, earlier_trade_dates=()):
     """全銘柄の取引日を集約し、各 ISO 週の最終取引日を start〜end で返す。"""
-    all_dates = set()
+    all_dates = {d for d in earlier_trade_dates if start <= d <= end}
     for series in prices.values():
         for row in series:
             if start <= row[0] <= end:
@@ -365,7 +368,7 @@ def _compute_snapshot(D, prices, annuals, quarters, divs, shares, nk, market, re
     nk_closes = [x[1] for x in nk]
     nk_chg = _nikkei_1m_chg(nk_dates, nk_closes, D)
 
-    d_500 = D - timedelta(days=500)
+    d_500 = D - timedelta(days=PRICE_LOOKBACK_DAYS)
     d_380 = D - timedelta(days=380)
     d_ytd = date(D.year, 1, 1)
 
@@ -424,21 +427,36 @@ def run(backfill=False, weeks=None, latest_only=False):
     print("=== 週次スナップショット計算 ===")
     # 読込前の版を使う。計算中に再生成されても、古い版の結果は参照ビューで公開されない。
     conn = get_conn(); cur = conn.cursor()
-    cur.execute("SELECT code,series_revision FROM price_adjustment_state WHERE status IN ('published','audit_due')")
-    revisions = dict(cur.fetchall())
-    cur.execute("SELECT value FROM price_sync_state WHERE name=%s", ("financial_formula_version",))
-    formula_state = cur.fetchone()
-    formula_state_pending = not formula_state or formula_state[0] != FINANCIAL_FORMULA_VERSION
-    formula_rebuild_dates = (
-        _missing_formula_snapshot_dates(cur) if formula_state_pending else []
-    )
-    cur.execute("""SELECT s.code FROM price_adjustment_state s
-                   WHERE s.status IN ('published','audit_due') AND s.series_revision IS NOT NULL
-                     AND NOT EXISTS (SELECT 1 FROM price_sync_state h WHERE h.name=CONCAT('history_series:',s.code)
-                                     AND h.value=s.series_revision AND h.error IS NULL)""")
-    rebuild_codes = {r[0] for r in cur.fetchall()}
-    cur.close(); conn.close()
-    data = _load_all()
+    earlier_trade_dates = []
+    try:
+        cur.execute("SELECT code,series_revision FROM price_adjustment_state WHERE status IN ('published','audit_due')")
+        revisions = dict(cur.fetchall())
+        cur.execute("SELECT value FROM price_sync_state WHERE name=%s", ("financial_formula_version",))
+        formula_state = cur.fetchone()
+        formula_state_pending = not formula_state or formula_state[0] != FINANCIAL_FORMULA_VERSION
+        formula_rebuild_dates = (
+            _missing_formula_snapshot_dates(cur) if formula_state_pending else []
+        )
+        cur.execute("""SELECT s.code FROM price_adjustment_state s
+                       WHERE s.status IN ('published','audit_due') AND s.series_revision IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM price_sync_state h WHERE h.name=CONCAT('history_series:',s.code)
+                                         AND h.value=s.series_revision AND h.error IS NULL)""")
+        rebuild_codes = {r[0] for r in cur.fetchall()}
+        price_since = PRICE_INPUT_START
+        if not (backfill or weeks or formula_rebuild_dates):
+            cur.execute("""SELECT date FROM price_history WHERE date >= %s AND close > 0
+                           ORDER BY date DESC LIMIT 1""", (PRICE_INPUT_START,))
+            latest = cur.fetchone()
+            if latest:
+                price_since = max(PRICE_INPUT_START, latest[0] - timedelta(days=PRICE_LOOKBACK_DAYS + RECENT_SNAPSHOT_DAYS))
+        if rebuild_codes and price_since > SNAPSHOT_START:
+            # 古い週の最終営業日は、修復銘柄にその日の約定がない場合も市場全体から決める。
+            cur.execute("""SELECT DISTINCT date FROM price_history
+                           WHERE date >= %s AND date < %s AND close > 0""", (SNAPSHOT_START, price_since))
+            earlier_trade_dates = [r[0] for r in cur.fetchall()]
+        data = _load_all(cur, price_since, rebuild_codes)
+    finally:
+        cur.close(); conn.close()
     prices, annuals, quarters, divs, shares, nk, market = data
 
     end = max((s[-1][0] for s in prices.values() if s), default=date.today())
@@ -447,11 +465,11 @@ def run(backfill=False, weeks=None, latest_only=False):
     elif weeks:
         start = end - timedelta(weeks=weeks)
     else:
-        start = end - timedelta(days=10)  # 最新週のみ
+        start = end - timedelta(days=RECENT_SNAPSHOT_DAYS)
     recent_start = start
     if rebuild_codes:
         start = min(start,SNAPSHOT_START)
-    snap_dates = _weekly_snapshot_dates(prices, start, end)
+    snap_dates = _weekly_snapshot_dates(prices, start, end, earlier_trade_dates)
     # 過去に公開した日次版も、式変更時はその日付だけ正確に再生成する。
     snap_dates = sorted(set(snap_dates) | set(formula_rebuild_dates))
     formula_rebuild_dates = set(formula_rebuild_dates)

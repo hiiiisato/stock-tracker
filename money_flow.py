@@ -32,7 +32,7 @@ import sys
 from collections import defaultdict
 from datetime import date, timedelta
 from statistics import median, pstdev
-from config import get_conn
+from config import bulk_upsert, get_conn
 
 LOOKBACK_WEEKS = 26      # 計算対象の週数（13週ベースライン + 表示13週）
 BASELINE_WEEKS = 13      # flow_ratio のベースライン週数
@@ -48,6 +48,11 @@ SIZE_BUCKETS = [
 ]
 
 GROUP_TYPE_LABELS = {"theme": "テーマ", "sector": "業種", "size": "規模", "style": "スタイル"}
+FLOW_COLUMNS = [
+    "week_end", "group_type", "group_key", "group_label", "n_stocks", "turnover",
+    "turnover_share", "flow_ratio", "zscore", "ret_median", "ret_mean", "breadth",
+    "excess_topix", "flow_class", "last_trade_date", "top_stocks", "updated_at",
+]
 
 
 def ensure_table():
@@ -171,6 +176,32 @@ def get_group_members(group_type: str, group_key: str) -> tuple[list[str], str]:
     target = (group_type, group_key)
     codes = [c for c, gl in groups.items() if target in gl]
     return codes, labels.get(target, group_key)
+
+
+def _save_weekly_rows(cur, weeks: list[date], rows: list[tuple]) -> int:
+    """対象週の集計結果を同期し、同じ値の行はそのまま保持する。"""
+    value_columns = ",".join(FLOW_COLUMNS[:-1])
+    placeholders = ",".join(["%s"] * len(weeks))
+    cur.execute(f"""SELECT {value_columns} FROM money_flow_weekly
+                    WHERE week_end IN ({placeholders})
+                    ORDER BY week_end,group_type,group_key FOR UPDATE""", weeks)
+    existing = {row[:3]: row for row in cur.fetchall()}
+    changed = []
+    for row in rows:
+        stored = existing.pop(row[:3], None)
+        if row[:-1] != stored:
+            changed.append(row)
+
+    # 構成変更や銘柄数不足で今回の集計から消えたグループだけを対象週から削除する。
+    obsolete = list(existing)
+    for start in range(0, len(obsolete), 500):
+        keys = obsolete[start:start + 500]
+        tuples = ",".join(["(%s,%s,%s)"] * len(keys))
+        cur.execute(f"""DELETE FROM money_flow_weekly
+                        WHERE (week_end,group_type,group_key) IN ({tuples})""",
+                    [value for key in keys for value in key])
+    bulk_upsert(cur, "money_flow_weekly", FLOW_COLUMNS, changed, update_cols=FLOW_COLUMNS[3:])
+    return len(changed)
 
 
 def compute(weeks: int = LOOKBACK_WEEKS) -> int:
@@ -351,37 +382,12 @@ def compute(weeks: int = LOOKBACK_WEEKS) -> int:
             flow_class, last_dt, top_json, now,
         ))
 
-    # 再計算対象週の既存行を先に削除してから入れ直す。これにより、テーマ除外や
-    # 銘柄異動で MIN_STOCKS 未満に落ちたグループの「古い行」が残留するのを防ぐ
-    # （残ると、もう集計対象でないコングロマリットが表示され続けてしまう）。
-    refresh_weeks = sorted(set(week_list[1:]))
-    if refresh_weeks:
-        ph = ",".join(["%s"] * len(refresh_weeks))
-        cur.execute(f"DELETE FROM money_flow_weekly WHERE week_end IN ({ph})", refresh_weeks)
-
-    cur.executemany("""
-        INSERT INTO money_flow_weekly
-            (week_end, group_type, group_key, group_label, n_stocks,
-             turnover, turnover_share, flow_ratio, zscore,
-             ret_median, ret_mean, breadth, excess_topix,
-             flow_class, last_trade_date, top_stocks, updated_at)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON DUPLICATE KEY UPDATE
-            group_label=VALUES(group_label), n_stocks=VALUES(n_stocks),
-            turnover=VALUES(turnover), turnover_share=VALUES(turnover_share),
-            flow_ratio=VALUES(flow_ratio), zscore=VALUES(zscore),
-            ret_median=VALUES(ret_median),
-            ret_mean=VALUES(ret_mean), breadth=VALUES(breadth),
-            excess_topix=VALUES(excess_topix), flow_class=VALUES(flow_class),
-            last_trade_date=VALUES(last_trade_date),
-            top_stocks=VALUES(top_stocks), updated_at=VALUES(updated_at)
-    """, upserts)
-    saved = len(upserts)
+    saved = _save_weekly_rows(cur, week_list[1:], upserts)
     conn.commit()
     cur.close()
     conn.close()
-    print(f"  資金フロー保存: {saved} 行（{len(week_list)}週 × グループ）")
-    return saved
+    print(f"  資金フロー保存: {saved}/{len(upserts)} 行更新（{len(week_list)}週 × グループ）")
+    return len(upserts)
 
 
 if __name__ == "__main__":

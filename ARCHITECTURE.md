@@ -55,6 +55,8 @@ DB構造、取得元の優先順位、正本、公開ビュー、品質状態、
    `price_sync_state` の価格等の世代とバリュエーションの世代は別行とし、Webは両方を1回で読む。
    バリュエーションは価格版を保存直前に検証する。一時的なロック競合・接続断では失敗した銘柄群だけを
    新しいトランザクションで読み直す。
+8. 定期集計は既存の計算窓と週・日付の決定規則を維持する。テーマ日次統計と週次資金フローは
+   計算値が変わった行を保存し、資金フローで対象週から消えたグループは同じトランザクションで除去する。
 
 ### スクリーニング公開版の契約
 
@@ -350,6 +352,8 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 - `compute_stats_history.py` — 週次スナップショット → `price_stats_history`（PIT補正=期末+45日）。
   fscore も PIT（`_pit_fm`）で再現。式版変更時は全履歴を自動再生成する。各日の全行保存後に
   `screening_snapshot.py` を通して公開用の完成版を作る。`screening_metrics_current` は最新日の行だけを返す
+  通常便の全銘柄価格は直近の対象日と最大500日の計算窓を含む範囲で読む。古い価格系列は修復対象の銘柄だけを読み、
+  週の最終取引日は市場全体の公開価格から決める。バックフィルと式版変更時は従来の全価格期間を読む。
 - `screening_snapshot.py` — 現在画面とバックテストの共通読取モデル。同じ指標定義・NULLルールでAPI行を作り、`ready` の完成版だけを返す。財務未取得は不合格(0)ではなくNULLとする
 - `compute_theoretical.py` — はっしゃん式理論株価 → `theoretical_values`。係数は config.py
 - `theme_master.py` — **統一テーママスタ（みんかぶを正とする。2026-07再設計）**。
@@ -360,14 +364,16 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
   `theme_members.manual_lock`(pin3/pin2/pin1/exclude)は同期に常に勝つ（手動メンテ用）。
   日次で120テーマずつ古い順に巡回(全体≒週1周)・テーマ一覧は毎日取得し新テーマ即日検出。
   **アクセス注意**: minkabuはUA判定あり（Chrome風UAは503）。必ず `MINKABU_HEADERS`(Safari系UA+Referer)を使う。
-  取得失敗時は既存データ維持（壊れない）。旧ヒューリスティック版(kabutanタグ+EDINET本文+Gemini)はgit履歴参照。
+  取得失敗時は既存データを維持する。HTTP 429、または一覧と構成銘柄で拒否応答が続く場合は
+  当日の巡回を打ち切り、次の定期便で再開する。旧ヒューリスティック版(kabutanタグ+EDINET本文+Gemini)はgit履歴参照。
   **手動テーマ**: みんかぶに無いテーマは `MANUAL_THEMES`（宇宙開発・SaaS。origin='manual'・同期対象外・構成はpin固定）。
   **掲載枠指定(featured列)**: `LONGRUN_THEMES`(手動15件)→'long' / `WATCH_THEMES`(オーナー興味・手動)→'watch' に毎回同期。
   好調テーマは自動判定＋'pin'/'ban'で上書き。優先順: long > watch（同名はロングラン扱い）
 - `theme_score.py` — テーマ別日次統計・過熱スコア → `theme_daily_stats`（全~1,100テーマ・2024-01〜）。
   ソースは統一テーママスタ（tier>=2・みんかぶ関連度60-100を加重に使用）。個別リターンは±25%に
   クリップ（新規上場初日等の異常値が指数を歪めない頑健化）。日次は増分計算（過去70日をロードし
-  アンカー継続・派生値はレンジクリップして書込み）。全再計算は `--all`
+  アンカー継続・派生値はレンジクリップして書込み）。全再計算 (`--all` または価格系列更新時) は
+  10営業日ずつ価格を一括取得し、生統計と派生値の差分だけを保存する。
 - `rankings.py` — 日次/週次ランキング → `rankings`
 - `line_notify.py` — LINE Messaging API への汎用テキストpush（`push_text`/`is_configured`）。
   日次レポート完成通知のトランスポート。環境変数 `LINE_CHANNEL_ACCESS_TOKEN`/`LINE_USER_ID`、
@@ -414,7 +420,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
   週間売買代金シェアの対13週平均比（flow_ratio）・**Zスコア**（母数非依存の流入強度＝今週シェアが過去13週の
   変動幅の何σ分か。小グループの偶然のブレを排除）・騰落率中央値・上昇銘柄比率・対TOPIXを算出。
   **flow_class**で分類: inflow=買い優勢の流入 / dump=大商い×下落の投げ売り / outflow=流出 / neutral。
-  毎回直近26週を再計算してupsert（自己修復）。週キーはISO週の金曜日。
+  毎回直近26週を再計算し、値の変化と対象から外れたグループを反映する。週キーはISO週の金曜日。
   ※売買代金だけでは「買われた」と「売られた」を区別できない → 表示(/flows・日次レポート)は
     「買い優勢の流入」と「投げ売り警戒」を分けて出す。テーマは規模足切り(100億+・8銘柄+)でノイズ除去
 - `seed_themes.py` — テーママスタ・銘柄×テーマ関連の投入（テーマ追加時に再実行する保守スクリプト）
@@ -505,10 +511,10 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 分析 | `theoretical_values` | compute_theoretical.py |
 | 分析 | `rankings` `swing_scores` `price_events` | 各計算モジュール |
 | テーマ | `themes` `theme_members` | **theme_master.py（統一テーママスタ＝みんかぶ全~780テーマ×編集済み関連度）**。集計は tier>=2 のみ |
-| テーマ | `theme_daily_stats` | theme_score.py（テーマ指数・過熱スコア。theme_id=themes.id・みんかぶマスタベース） |
+| テーマ | `theme_daily_stats` | theme_score.py（テーマ指数・過熱スコア。theme_id=themes.id・みんかぶマスタベース。計算値の差分を書き込む） |
 | テーマ | `theme_categories` `stock_themes` | 旧自前キュレーション（2026-07にみんかぶへ統一・現役コードから参照なし・更新停止。seed_themes.py/theme_report.pyはarchive/へ） |
 | テーマ | `kabutan_themes` | 旧kabutanタグ（2026-07取得廃止・未参照・履歴として残置） |
-| 分析 | `money_flow_weekly` | money_flow.py（グループ別の週次資金フロー） |
+| 分析 | `money_flow_weekly` | money_flow.py（グループ別の週次資金フロー。更新時刻は集計値が最後に変わった時刻） |
 | テキスト | `edinet_text_blocks` `edinet_text_meta` | edinet_texts.py（metaは解決失敗銘柄のnegative cache・再スキャン防止） |
 | 会社情報 | `company_segments` `company_segments_meta` | edinet_segments.py（セグメント別売上・利益の時系列） |
 | 開示 | `disclosures` `market_summary` | disclosures.py（TDnet全開示の蓄積＋日次市況考察） |

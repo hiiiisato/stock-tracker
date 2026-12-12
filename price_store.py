@@ -647,7 +647,8 @@ def load_candles(codes: list[str], since: date, cur=None) -> dict[str, list[dict
     return dict(result)
 
 
-def iter_price_rows(cur, fields: tuple[str,...], *, since=None, source="price_history",
+def iter_price_rows(cur, fields: tuple[str,...], *, since=None, before=None, codes: list[str] | None = None,
+                    source="price_history",
                     positive_only: bool = True, batch_size: int = PRICE_READ_BATCH_CODES):
     """全銘柄の長期バッチも100銘柄ずつ読む。TiDBで数百万行を一括ソートしない。"""
     allowed = {"code","date","open","high","low","close","volume","raw_open","raw_high","raw_low",
@@ -657,15 +658,18 @@ def iter_price_rows(cur, fields: tuple[str,...], *, since=None, source="price_hi
         raise ValueError("価格読取のテーブル・カラムが許可されていません")
     if batch_size < 1:
         raise ValueError("読取バッチは1銘柄以上が必要です")
-    cur.execute("SELECT DISTINCT code FROM daily_prices" + (" WHERE date >= %s" if since else "") + " ORDER BY code",
-                (since,) if since else ())
-    codes = [r[0] for r in cur.fetchall()]
+    if codes is None:
+        cur.execute("SELECT DISTINCT code FROM daily_prices" + (" WHERE date >= %s" if since else "") + " ORDER BY code",
+                    (since,) if since else ())
+        codes = [r[0] for r in cur.fetchall()]
     projection = ",".join(f"p.`{f}`" for f in fields)
     for start in range(0,len(codes),batch_size):
         batch = codes[start:start+batch_size]
         clauses,params=[],[]
         if since:
             clauses.append("p.date >= %s");params.append(since)
+        if before:
+            clauses.append("p.date < %s");params.append(before)
         clauses.append("p.code IN (" + ",".join(["%s"]*len(batch)) + ")");params.extend(batch)
         if source == "daily_prices":
             clauses.append("p.price_basis=%s");params.append("raw")

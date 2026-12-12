@@ -40,7 +40,7 @@ class PublicationTest(unittest.TestCase):
     def test_theme_reindex_compounds_correctly_across_small_transactions(self):
         import theme_score
         conn=Mock();cur=conn.cursor.return_value
-        cur.fetchall.return_value=[(date(2026,9,1)+timedelta(days=i),1,1,100,0.5,999) for i in range(3)]
+        cur.fetchall.return_value=[(date(2026,9,1)+timedelta(days=i),1,1,100,0.5,999,None,None) for i in range(3)]
         with patch.object(theme_score,'PRICE_DERIVED_COMMIT_ROWS',2), \
                 patch.object(theme_score,'bulk_upsert') as save,patch.object(store,'bump_generation') as changed:
             self.assertEqual(theme_score._update_derived(conn),3)

@@ -35,6 +35,7 @@ SURGE_WINDOW = 20
 
 # 過熱スコアの週間リターン計算ウィンドウ（営業日）
 HEAT_WINDOW = 5
+READ_BATCH_DAYS = 10  # 全期間の再計算も、最大10営業日ずつ価格を読み込む
 
 # 過熱スコアの重み（合計 1.0）
 # ・return : 週間リターン(%) ← 上昇幅の大きさ
@@ -73,29 +74,7 @@ def _get_theme_stocks(conn) -> dict[int, list[dict]]:
     return dict(result)
 
 
-def _compute_raw_day(conn, target_date: date, theme_stocks: dict) -> int:
-    """
-    指定日の生統計（avg_change_pct / total_turnover / net_turnover / breadth_ratio）を
-    計算して UPSERT する。
-    index_value / turnover_surge / heat_score は _update_derived で後処理。
-    Returns: 更新したテーマ数
-    """
-    cur = conn.cursor()
-
-    # 当日の全銘柄価格を一括取得
-    # turnoverはJ-Quants無料プランでは未提供のため、volume×closeで代替
-    cur.execute("""
-        SELECT code, change_pct,
-               COALESCE(turnover, volume * close) AS effective_turnover
-        FROM price_history
-        WHERE date = %s AND close IS NOT NULL
-    """, (target_date,))
-    price_map: dict[str, tuple] = {r[0]: r for r in cur.fetchall()}
-
-    if not price_map:
-        cur.close()
-        return 0
-
+def _raw_rows(target_date: date, theme_stocks: dict, price_map: dict[str, tuple]) -> list[tuple]:
     rows = []
     for theme_id, stocks in theme_stocks.items():
         hits = [(s, price_map[s["code"]]) for s in stocks if s["code"] in price_map]
@@ -127,21 +106,45 @@ def _compute_raw_day(conn, target_date: date, theme_stocks: dict) -> int:
             round(breadth, 4),
         ))
 
-    if rows:
-        # index_value / turnover_surge / heat_score は update_cols に含めない
-        # → ON DUPLICATE KEY UPDATE でも既存の派生値を上書きしない
-        bulk_upsert(
-            cur, "theme_daily_stats",
-            ["date", "theme_id", "stock_count", "avg_change_pct",
-             "total_turnover", "net_turnover", "breadth_ratio"],
-            rows,
-            update_cols=["stock_count", "avg_change_pct",
-                         "total_turnover", "net_turnover", "breadth_ratio"],
-        )
-        conn.commit()
+    return rows
 
+
+def _compute_raw_days(conn, dates: list[date], theme_stocks: dict) -> int:
+    cur = conn.cursor()
+    columns = ["date", "theme_id", "stock_count", "avg_change_pct",
+               "total_turnover", "net_turnover", "breadth_ratio"]
+    written = 0
+    for start in range(0, len(dates), READ_BATCH_DAYS):
+        batch = dates[start:start + READ_BATCH_DAYS]
+        bounds = (batch[0], batch[-1])
+        cur.execute("""
+            SELECT date,code,change_pct,COALESCE(turnover, volume * close)
+            FROM price_history WHERE date BETWEEN %s AND %s AND close IS NOT NULL
+        """, bounds)
+        prices = defaultdict(dict)
+        for dt, code, change_pct, turnover in cur.fetchall():
+            prices[dt][code] = (code, change_pct, turnover)
+        cur.execute("""
+            SELECT date,theme_id,stock_count,avg_change_pct,total_turnover,net_turnover,breadth_ratio
+            FROM theme_daily_stats WHERE date BETWEEN %s AND %s
+        """, bounds)
+        saved = {(dt, theme): (count, _float(avg), turnover, net, _float(breadth))
+                 for dt, theme, count, avg, turnover, net, breadth in cur.fetchall()}
+        rows = [row for dt in batch for row in _raw_rows(dt, theme_stocks, prices[dt])
+                if row[2:] != saved.get(row[:2])]
+        for offset in range(0, len(rows), PRICE_DERIVED_COMMIT_ROWS):
+            bulk_upsert(cur, "theme_daily_stats", columns, rows[offset:offset + PRICE_DERIVED_COMMIT_ROWS],
+                        update_cols=columns[2:])
+            conn.commit()
+        if not rows:
+            conn.commit()
+        written += len(rows)
     cur.close()
-    return len(rows)
+    return written
+
+
+def _float(value) -> float | None:
+    return float(value) if value is not None else None
 
 
 def _update_derived(conn, since: date | None = None) -> int:
@@ -157,27 +160,30 @@ def _update_derived(conn, since: date | None = None) -> int:
     cur = conn.cursor()
     if since is None:
         cur.execute("""
-            SELECT date, theme_id, avg_change_pct, total_turnover, breadth_ratio, index_value
+            SELECT date, theme_id, avg_change_pct, total_turnover, breadth_ratio,
+                   index_value, turnover_surge, heat_score
             FROM theme_daily_stats ORDER BY theme_id, date
         """)
     else:
         cur.execute("""
-            SELECT date, theme_id, avg_change_pct, total_turnover, breadth_ratio, index_value
+            SELECT date, theme_id, avg_change_pct, total_turnover, breadth_ratio,
+                   index_value, turnover_surge, heat_score
             FROM theme_daily_stats WHERE date >= %s ORDER BY theme_id, date
         """, (since - timedelta(days=70),))
     all_rows = cur.fetchall()
 
     theme_data: dict[int, list[dict]] = defaultdict(list)
-    for dt, theme_id, avg_chg, total_t, breadth, idx_stored in all_rows:
+    for dt, theme_id, avg_chg, total_t, breadth, idx_stored, surge_stored, heat_stored in all_rows:
         theme_data[int(theme_id)].append({
             "date": dt,
             "avg_change_pct": float(avg_chg or 0),
             "total_turnover": int(total_t or 0),
             "breadth_ratio":  float(breadth or 0.5),
-            "index_stored":   float(idx_stored) if idx_stored is not None else None,
+            "stored": (_float(idx_stored), _float(surge_stored), _float(heat_stored)),
         })
 
     out_rows = []
+    has_target_rows = False
     for theme_id, data in theme_data.items():
         turnovers = [d["total_turnover"] for d in data]
 
@@ -185,7 +191,7 @@ def _update_derived(conn, since: date | None = None) -> int:
         for i, d in enumerate(data):
             if i == 0:
                 # 全再計算なら100起点。増分ならアンカー（保存済みindexを信頼して継続）
-                d["index_value"] = 100.0 if since is None else (d["index_stored"] or 100.0)
+                d["index_value"] = 100.0 if since is None else (d["stored"][0] or 100.0)
             else:
                 d["index_value"] = round(
                     data[i - 1]["index_value"] * (1 + d["avg_change_pct"] / 100), 4
@@ -198,6 +204,7 @@ def _update_derived(conn, since: date | None = None) -> int:
         for i, d in enumerate(data):
             if since is not None and d["date"] < since:
                 continue   # 増分モードでは対象日以降のみ書き込む
+            has_target_rows = True
             ref_idx = data[max(0, i - HEAT_WINDOW)]["index_value"]
             ret_5d  = (d["index_value"] / ref_idx - 1) * 100 if ref_idx else 0
             heat = (
@@ -207,12 +214,13 @@ def _update_derived(conn, since: date | None = None) -> int:
             )
             # 列型のレンジにクリップ（index DECIMAL(12,4) / surge・heat DECIMAL(8,4)）。
             # 売買代金ほぼゼロのテーマのsurge爆発等で書込みエラーにならないよう防御
-            out_rows.append([
-                d["date"], theme_id,
+            derived = (
                 min(d["index_value"], 99999999.0),
                 min(d["turnover_surge"], 9999.0),
                 max(-9999.0, min(9999.0, round(heat, 4))),
-            ])
+            )
+            if derived != d["stored"]:
+                out_rows.append((d["date"], theme_id, *derived))
 
     # (date, theme_id) ユニークキーで既存行の派生3列だけ更新（batched・数十万行でも実用速度）
     # 無料TiDBで数十万行を同一トランザクションに保持しない。
@@ -225,7 +233,8 @@ def _update_derived(conn, since: date | None = None) -> int:
             update_cols=["index_value", "turnover_surge", "heat_score"],
         )
         conn.commit()
-    if out_rows:
+    # 生統計のcommit直後に止まった実行も、再試行でキャッシュ失効まで完了させる。
+    if has_target_rows:
         from price_store import bump_generation
         bump_generation(cur);conn.commit()
     cur.close()
@@ -252,12 +261,15 @@ def compute_day(target_date: date = None) -> None:
         cur.execute("SELECT MAX(date) FROM price_history")
         target_date = cur.fetchone()[0]
         cur.close()
+        if target_date is None:
+            conn.close()
+            return
 
     print(f"  対象日: {target_date}")
     theme_stocks = _get_theme_stocks(conn)
-    n_raw = _compute_raw_day(conn, target_date, theme_stocks)
+    n_raw = _compute_raw_days(conn, [target_date], theme_stocks)
     print(f"  生統計: {n_raw} テーマ更新")
-    n_der = _update_derived(conn, since=target_date)   # 増分（対象日以降のみ）
+    n_der = _update_derived(conn, since=target_date)
     print(f"  派生値: {n_der} 行更新")
     conn.close()
 
@@ -280,11 +292,7 @@ def compute_all() -> None:
     print(f"  対象期間: {dates[0]} 〜 {dates[-1]}  ({len(dates)} 営業日)")
     theme_stocks = _get_theme_stocks(conn)
 
-    total_raw = 0
-    for i, d in enumerate(dates, 1):
-        total_raw += _compute_raw_day(conn, d, theme_stocks)
-        if i % 20 == 0 or i == len(dates):
-            print(f"  [{i:3d}/{len(dates)}] {d} 処理完了")
+    total_raw = _compute_raw_days(conn, dates, theme_stocks)
 
     print(f"  生統計計: {total_raw} 行")
     print("  派生値を再計算中...")

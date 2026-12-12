@@ -49,6 +49,8 @@ DELAY             = 0.6   # リクエスト間隔(秒)
 ARCHIVE_DAYS      = 21    # みんかぶ一覧から消えてこの日数で自動archive
 MAX_LIST_PAGES    = 60    # テーマ一覧の最大ページ数（暴走ガード）
 MAX_MEMBER_PAGES  = 30    # 1テーマの構成銘柄最大ページ数（同上）
+BLOCKED_HTTP_STATUSES = {403, 405, 503}
+MAX_CONSECUTIVE_BLOCKS = 3
 
 # tier閾値（みんかぶ関連度 → 階層）
 # みんかぶは上位のみ関連度を細かく差別化し(60/70/75/80/90/100)、それ以外の「掲載はして
@@ -214,6 +216,12 @@ def _get(session: requests.Session, url: str, params: dict | None = None) -> req
     return r
 
 
+def _http_status(error: Exception) -> int | None:
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return error.response.status_code
+    return None
+
+
 def fetch_theme_list(session: requests.Session) -> list[str]:
     """みんかぶの全テーマ名を一覧ページングで取得（~780件・39ページ）。"""
     names: list[str] = []
@@ -292,12 +300,15 @@ def sync(max_themes: int = DAILY_SYNC_THEMES, only_theme: str | None = None,
     ensure_manual_and_longrun(cur, verbose=verbose)
     conn.commit()
 
+    # 一覧だけが失敗した場合は、既存テーマのURLで取得可否を確認する。
+    list_status = None
     # ① テーマ一覧の同期（only_theme指定時はスキップ）
     if only_theme is None:
         try:
             names = fetch_theme_list(session)
         except Exception as e:  # noqa: BLE001
             print(f"  [一覧] 取得失敗（既存データ維持で続行）: {str(e)[:80]}")
+            list_status = _http_status(e)
             names = []
         stats["themes_seen"] = len(names)
         if names:
@@ -352,15 +363,27 @@ def sync(max_themes: int = DAILY_SYNC_THEMES, only_theme: str | None = None,
         """, (max_themes,))
     targets = cur.fetchall()
 
+    list_blocked = list_status in BLOCKED_HTTP_STATUSES
+    blocked = int(list_blocked)
+    if list_status == 429:
+        print("  [みんかぶ] HTTP 429 のため、構成銘柄の取得は次回に持ち越します")
+        targets = ()
     for tid, tname in targets:
         try:
             members, description = fetch_members(session, tname)
         except Exception as e:  # noqa: BLE001
             stats["failed"] += 1
+            status = _http_status(e)
+            blocked = blocked + 1 if status in BLOCKED_HTTP_STATUSES else 0
             if verbose:
                 print(f"  [{tname}] 取得失敗（既存維持）: {str(e)[:60]}")
+            if status == 429 or (list_blocked and blocked >= MAX_CONSECUTIVE_BLOCKS):
+                print(f"  [みんかぶ] HTTP {status} のため巡回を中断し、次回に持ち越します")
+                break
             time.sleep(DELAY * 3)
             continue
+        list_blocked = False
+        blocked = 0
         if not members:
             stats["failed"] += 1
             continue
