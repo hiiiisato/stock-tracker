@@ -18,6 +18,7 @@
 """
 
 from __future__ import annotations
+import hashlib
 import os
 import re
 import sys
@@ -29,7 +30,7 @@ from urllib.parse import urljoin
 import requests
 from dotenv import load_dotenv
 
-from config import get_conn, bulk_upsert
+from config import bulk_upsert, db, get_conn
 
 load_dotenv()
 
@@ -133,10 +134,14 @@ def ensure_tables():
             extra_stocks_json  MEDIUMTEXT,
             macro_view         TEXT,
             strategy           TEXT,
+            checked_pdf_sha256 CHAR(64) NULL,
             created_at         DATETIME DEFAULT NOW(),
             UNIQUE KEY uq_fund_date (fund_key, report_date)
         )
     """)
+    cur.execute("SHOW COLUMNS FROM fund_reports")
+    if "checked_pdf_sha256" not in {row[0] for row in cur.fetchall()}:
+        cur.execute("ALTER TABLE fund_reports ADD COLUMN IF NOT EXISTS checked_pdf_sha256 CHAR(64) NULL")
     conn.commit()
     cur.close(); conn.close()
 
@@ -319,7 +324,14 @@ def process_fund(fund: dict, force: bool = False) -> str:
     found = find_latest_report_pdf(fund)
     if not found:
         return "not_found"
-    pdf_bytes, pdf_url, _approx_date = found
+    pdf_bytes, pdf_url, approx_date = found
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    if not force:
+        with db() as cur:
+            cur.execute("""SELECT 1 FROM fund_reports
+                           WHERE fund_key=%s AND checked_pdf_sha256=%s LIMIT 1""", (fund_key, digest))
+            if cur.fetchone():
+                return "already_exists"
 
     text = _extract_pdf_text(pdf_bytes, page_range=fund.get("page_range"))
     if not text.strip():
@@ -332,34 +344,29 @@ def process_fund(fund: dict, force: bool = False) -> str:
 
     try:
         report_date = datetime.strptime(data["report_date"], "%Y-%m-%d").date()
-    except Exception:
-        report_date = _approx_date
+    except (KeyError, TypeError, ValueError):
+        report_date = approx_date
+        digest = None  # 近似日付で取り込んだPDFは、同一バイトでも基準日を次回確認する。
 
-    conn = get_conn(); cur = conn.cursor()
-    if not force:
-        cur.execute("SELECT 1 FROM fund_reports WHERE fund_key=%s AND report_date=%s",
-                     (fund_key, report_date))
-        if cur.fetchone():
-            cur.close(); conn.close()
-            return "already_exists"
-
-    cur.execute("""
-        INSERT INTO fund_reports
-            (fund_key, report_date, pdf_url, holdings_json, extra_stocks_json, macro_view, strategy)
-        VALUES (%s,%s,%s,%s,%s,%s,%s)
-        ON DUPLICATE KEY UPDATE
-            pdf_url=VALUES(pdf_url), holdings_json=VALUES(holdings_json),
-            extra_stocks_json=VALUES(extra_stocks_json),
-            macro_view=VALUES(macro_view), strategy=VALUES(strategy)
-    """, (
-        fund_key, report_date, pdf_url,
-        json.dumps(data.get("holdings", []), ensure_ascii=False),
-        json.dumps(data.get("extra_mentioned_stocks", []), ensure_ascii=False),
-        data.get("macro_view", ""), data.get("strategy", ""),
-    ))
-    conn.commit()
-    cur.close(); conn.close()
-    return "ok"
+    updates = "checked_pdf_sha256=COALESCE(VALUES(checked_pdf_sha256), checked_pdf_sha256)"
+    if force:
+        updates = """pdf_url=VALUES(pdf_url), holdings_json=VALUES(holdings_json),
+                     extra_stocks_json=VALUES(extra_stocks_json), macro_view=VALUES(macro_view),
+                     strategy=VALUES(strategy), checked_pdf_sha256=VALUES(checked_pdf_sha256)"""
+    with db() as cur:
+        cur.execute(f"""
+            INSERT INTO fund_reports
+                (fund_key, report_date, pdf_url, holdings_json, extra_stocks_json,
+                 macro_view, strategy, checked_pdf_sha256)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+            ON DUPLICATE KEY UPDATE {updates}
+        """, (
+            fund_key, report_date, pdf_url,
+            json.dumps(data.get("holdings", []), ensure_ascii=False),
+            json.dumps(data.get("extra_mentioned_stocks", []), ensure_ascii=False),
+            data.get("macro_view", ""), data.get("strategy", ""), digest,
+        ))
+        return "ok" if force or cur.rowcount == 1 else "already_exists"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

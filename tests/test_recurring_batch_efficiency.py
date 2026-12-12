@@ -1,11 +1,13 @@
 from datetime import date, timedelta
 from decimal import Decimal
+import hashlib
 import unittest
 from unittest.mock import Mock, patch
 
 import requests
 
 import compute_stats_history as history
+import fund_watch
 import money_flow
 import price_store
 import theme_master
@@ -93,6 +95,62 @@ class MoneyFlowWriteTest(unittest.TestCase):
         self.assertEqual(save.call_args.args[3], [changed, new])
         self.assertIn("DELETE FROM money_flow_weekly", cur.execute.call_args.args[0])
         self.assertEqual(cur.execute.call_args.args[1], list(removed[:3]))
+
+
+class FundReportReuseTest(unittest.TestCase):
+    def test_known_pdf_returns_before_extraction_or_gemini(self):
+        fund = {"fund_key": "fund", "fund_name": "Example"}
+        pdf = b"%PDF known report"
+        with (
+            patch.object(fund_watch, "find_latest_report_pdf", return_value=(pdf, "https://example.org/a.pdf", date(2026, 12, 1))),
+            patch.object(fund_watch, "db") as db,
+            patch.object(fund_watch, "_extract_pdf_text") as extract,
+            patch.object(fund_watch, "_call_gemini") as gemini,
+        ):
+            cur = db.return_value.__enter__.return_value
+            cur.fetchone.return_value = (1,)
+            self.assertEqual(fund_watch.process_fund(fund), "already_exists")
+        self.assertEqual(cur.execute.call_args.args[1], ("fund", hashlib.sha256(pdf).hexdigest()))
+        extract.assert_not_called()
+        gemini.assert_not_called()
+
+    def test_new_pdf_for_existing_report_saves_digest_without_overwriting_extraction(self):
+        fund = {"fund_key": "fund", "fund_name": "Example"}
+        pdf = b"%PDF revised report on the same URL"
+        with (
+            patch.object(fund_watch, "find_latest_report_pdf", return_value=(pdf, "https://example.org/a.pdf", date(2026, 12, 1))),
+            patch.object(fund_watch, "db") as db,
+            patch.object(fund_watch, "_extract_pdf_text", return_value="月報"),
+            patch.object(fund_watch, "_call_gemini", return_value={"report_date": "2026-11-30"}) as gemini,
+        ):
+            cur = db.return_value.__enter__.return_value
+            cur.fetchone.return_value = None
+            cur.rowcount = 2
+            self.assertEqual(fund_watch.process_fund(fund), "already_exists")
+        sql, params = cur.execute.call_args.args
+        update_clause = sql.split("ON DUPLICATE KEY UPDATE", 1)[1]
+        self.assertIn("checked_pdf_sha256", update_clause)
+        self.assertNotIn("holdings_json", update_clause)
+        self.assertEqual(params[-1], hashlib.sha256(pdf).hexdigest())
+        gemini.assert_called_once()
+
+    def test_force_keeps_reanalysis_and_approximate_dates_do_not_cache(self):
+        fund = {"fund_key": "fund", "fund_name": "Example"}
+        approx_date = date(2026, 12, 1)
+        with (
+            patch.object(fund_watch, "find_latest_report_pdf", return_value=(b"%PDF report", "https://example.org/a.pdf", approx_date)),
+            patch.object(fund_watch, "db") as db,
+            patch.object(fund_watch, "_extract_pdf_text", return_value="月報"),
+            patch.object(fund_watch, "_call_gemini", return_value={"macro_view": "要約"}) as gemini,
+        ):
+            cur = db.return_value.__enter__.return_value
+            self.assertEqual(fund_watch.process_fund(fund, force=True), "ok")
+        cur.execute.assert_called_once()
+        sql, params = cur.execute.call_args.args
+        self.assertIn("holdings_json=VALUES(holdings_json)", sql)
+        self.assertEqual(params[1], approx_date)
+        self.assertIsNone(params[-1])
+        gemini.assert_called_once()
 
 
 class ScreeningHistoryReadTest(unittest.TestCase):

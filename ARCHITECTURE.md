@@ -57,6 +57,8 @@ DB構造、取得元の優先順位、正本、公開ビュー、品質状態、
    新しいトランザクションで読み直す。
 8. 定期集計は既存の計算窓と週・日付の決定規則を維持する。テーマ日次統計と週次資金フローは
    計算値が変わった行を保存し、資金フローで対象週から消えたグループは同じトランザクションで除去する。
+9. ファンドの月次レポートは取り込み済みの基準日と照合したPDFのSHA-256を記録する。同じファンドの
+   同一PDFを再取得した場合は抽出結果を再利用する。基準日が近似の場合は次回も解析する。
 
 ### スクリーニング公開版の契約
 
@@ -336,7 +338,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
   - `python youtube_insights.py --reresolve` — 保存済み要約の社名→コードを現行ロジックで解き直す
     （Gemini不要）。名寄せ改善やマスタ社名変更を過去分へ反映する保守用。**解決済みコードを空に戻さない**
     （旧社名でのみ解けていたリンクを落とさないため）
-- `fund_watch.py` — ファンド月次レポートPDF取込＋Gemini構造化抽出 → `fund_master`/`fund_reports`。FUND_DEFSの `url_mode` (template/scrape/direct) と `page_range` で各運用会社の方式差を吸収
+- `fund_watch.py` — ファンド月次レポートPDF取込＋Gemini構造化抽出 → `fund_master`/`fund_reports`。FUND_DEFSの `url_mode` (template/scrape/direct) と `page_range` で各運用会社の方式差を吸収。定期便は確認済みの同一PDFの解析を省略し、`--force` で再解析できる。
 - `disclosures.py` — TDnet適時開示の蓄積・分析 → `disclosures`/`market_summary`。タイトルからカテゴリ・ポジネガをルール分類（APIコストゼロ）。好材料（上方修正・増配等）はPDF本文をGeminiで読み修正理由＋関連テーマを抽出、テーマ経由で関連銘柄をサジェスト。業種・テーマ・開示動向から日次市況コメントも生成。**TDnetは約1ヶ月で消えるため毎日蓄積が必須**
 
 ### 計算・分析
@@ -520,7 +522,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 開示 | `disclosures` `market_summary` | disclosures.py（TDnet全開示の蓄積＋日次市況考察） |
 | 会社情報 | `stocks.business_summary/website`（カラム） | company_profile.py（簡単な事業内容=kabutan概要） |
 | 会社情報 | `stocks.business_description`（カラム） | edinet_business.py / edinet_texts.py（詳細=有報「事業の内容」） |
-| ファンド | `fund_master` `fund_reports` | fund_watch.py |
+| ファンド | `fund_master` `fund_reports` | fund_watch.py。初回バッチで `checked_pdf_sha256` をNULL許容で追加し、基準日を照合したPDFの再解析を省略 |
 | YouTube | `youtube_channels` `youtube_videos` `youtube_weekly` `youtube_daily` | youtube_insights.py（週次AI巡回・動画分析・横断サマリー。日次は大引け解説を集約し日次レポートへ差し込む） |
 | レポート | `daily_reports` | daily_report.py（日次HTMLとLINE送信状態。通知はreport_date単位で冪等） |
 | コンセンサス | `analyst_consensus` | analyst_consensus.py（みんかぶ・目標株価/レーティング/会社予想vsコンセンサス） |
