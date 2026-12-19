@@ -14,9 +14,15 @@ export async function analysisApi(db,url,headers){
   AND i.day BETWEEN date(?,'-7 days') AND date('now','+9 hours') ORDER BY i.day DESC,i.pub DESC LIMIT 20`).bind(code,day).all();
   return json(JSON.stringify(results));
  }
- if(url.pathname!=='/model/rows')return deny(404);
+ if(!['/model/rows','/model/signals'].includes(url.pathname))return deny(404);
  const part=params.get('part');
- if(!/^\d{1,2}$/.test(part)||+part%8!==0)return deny(400);
+ if(!/^\d{1,3}$/.test(part)||+part%8!==0)return deny(400);
+ if(url.pathname==='/model/signals'){
+  const row=await db.prepare(`SELECT '['||group_concat(body,',')||']' content FROM
+   (SELECT p.body FROM trial_signal_page p JOIN trial_analysis_ready r USING(day,fin)
+    WHERE p.day=? AND p.fin=? ORDER BY p.part)`).bind(day,fin).first();
+  return row?.content?json(row.content):deny(404);
+ }
  const row=await db.prepare(`SELECT '['||group_concat(body,',')||']' content FROM
  (SELECT p.body FROM trial_analysis_page p JOIN trial_analysis_ready r USING(day,fin)
  WHERE p.day=? AND p.fin=? AND p.part>=? AND p.part<? ORDER BY p.part)`).bind(day,fin,+part,+part+8).first();
