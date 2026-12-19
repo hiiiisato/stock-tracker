@@ -4,3 +4,7 @@ CREATE TABLE IF NOT EXISTS trial_quote_batch(
  body TEXT NOT NULL CHECK(json_valid(body)),
  PRIMARY KEY(day,part)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS trial_quote_audit(
+ day TEXT PRIMARY KEY, stamp INTEGER NOT NULL, compared INTEGER NOT NULL,
+ matched INTEGER NOT NULL, no_reference INTEGER NOT NULL, withheld INTEGER NOT NULL
+) WITHOUT ROWID;

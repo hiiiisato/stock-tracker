@@ -34,3 +34,19 @@ test('stop on access denial',async()=>{
  for(let i=0;i<3;i++)await tick(d,u,t+i*60000,async()=>{n++;throw Error('http 429')});
  assert.equal(n,1);
 });
+import {audit} from './audit.mjs';
+test('JPX check is idempotent and excludes held, missing and unconfirmed values',async()=>{
+ const d=db();
+ d.sqlite.exec(`CREATE TABLE daily_job(day TEXT PRIMARY KEY,state TEXT);
+ CREATE TABLE observed_close(day TEXT,code TEXT,close REAL,PRIMARY KEY(day,code));
+ INSERT INTO daily_job VALUES('2026-12-18','reading');
+ INSERT INTO observed_close VALUES('2026-12-18','1234',11),('2026-12-18','1235',10),('2026-12-18','1236',9);`);
+ d.sqlite.prepare("INSERT INTO trial_quote_batch VALUES('2026-12-18',0,1,'done',1,3,?)").run(JSON.stringify(
+ ['1234','1235','1236','1237'].map(code=>({code,state:code==='1236'?'action':'observed',c:11}))));
+ const read=()=>d.sqlite.prepare('SELECT * FROM trial_quote_audit').all();
+ await audit(d,t);assert.equal(read().length,0);
+ d.sqlite.exec("UPDATE daily_job SET state='observed'");
+ await audit(d,t);await audit(d,t+1);
+ assert.equal(read().length,1);
+ assert.deepEqual({...read()[0]},{day:'2026-12-18',stamp:t,compared:2,matched:1,no_reference:1,withheld:1});
+});

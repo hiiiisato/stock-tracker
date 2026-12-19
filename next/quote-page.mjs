@@ -4,8 +4,9 @@ export async function quotes(path,env,headers){
  const last=await db.prepare("SELECT day FROM trial_quote_batch ORDER BY day DESC LIMIT 1").first();
  if(!last)return Response.json({rows:[]},{headers});
  const {results}=await db.prepare('SELECT part,stamp,state,body FROM trial_quote_batch WHERE day=? ORDER BY part').bind(last.day).all();
+ const audit=await db.prepare("SELECT * FROM trial_quote_audit ORDER BY day DESC LIMIT 1").first();
  const rows=results.flatMap(r=>JSON.parse(r.body).filter(x=>x.state==='observed'));
- return Response.json({day:last.day,rows,stamp:Math.max(...results.map(r=>r.stamp)),stop:results.some(r=>r.state==='stop'),failed:results.filter(r=>r.state==='error').length},{headers});
+ return Response.json({day:last.day,rows,audit,stamp:Math.max(...results.map(r=>r.stamp)),stop:results.some(r=>r.state==='stop'),failed:results.filter(r=>r.state==='error').length},{headers});
 }
 const page=`<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>終値の確認｜株式分析</title>
@@ -13,7 +14,7 @@ const page=`<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="vie
 <nav><a href="/">ホーム</a><a href="/screen">16条件の試算</a><a href="/daily">財務・開示</a></nav>
 <h1>終値の確認</h1><strong id="status">取得状況を確認中…</strong>
 <p>Yahoo の当日取得分（公式照合前）。取得中は一部のみ表示します。分割検出・出来高ゼロ・欠損行は除外しています。指標やランキングへの反映は検証後です。</p>
-<input type="search" id="search" placeholder="銘柄コード・会社名" aria-label="銘柄検索"> <button id="reload">更新</button>
+<p id="comparison"></p><input type="search" id="search" placeholder="銘柄コード・会社名" aria-label="銘柄検索"> <button id="reload">更新</button>
 <table><thead><tr><th>銘柄</th><th>終値（円）</th><th>出来高</th></tr></thead><tbody id="list"></tbody></table>
 <footer><button id="prev">前へ</button><span id="count"></span><button id="next">次へ</button></footer>
 <script>
@@ -40,7 +41,11 @@ el('reload').onclick=()=>location.reload();
 async function load(){
  const r=await fetch('/api/quotes');if(!r.ok)throw Error();
  const d=await r.json();rows=d.rows;
- el('status').textContent=d.day?d.day+'　'+rows.length+'銘柄　'+new Date(d.stamp).toLocaleTimeString('ja-JP',{timeZone:'Asia/Tokyo'})+(d.stop?' 取得停止':d.failed?' 一部失敗':''):'初回の取引日を待っています';
+ el('status').textContent=d.day?d.day+'　'+rows.length+'銘柄　取得 '+new Date(d.stamp).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})+(d.stop?' 取得停止':d.failed?' 一部失敗':''):'初回の取引日を待っています';
+ if(d.audit){
+  const a=d.audit;
+  el('comparison').textContent='JPX照合 '+a.day+' ｜ 一致 '+a.matched+' / '+a.compared+' 件 ・ 差異 '+(a.compared-a.matched)+' 件 ・ 参照値なし '+a.no_reference+' 件 ・ 保留等 '+a.withheld+' 件';
+ }else el('comparison').textContent='JPX日報の照合待ち';
  show();
 }
 load().catch(()=>{el('status').textContent='取得できませんでした。ホームで認証を確認してください。'});
