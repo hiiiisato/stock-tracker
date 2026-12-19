@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS trial_quote_batch(
+ day TEXT NOT NULL, part INTEGER NOT NULL, stamp INTEGER NOT NULL,
+ state TEXT NOT NULL, attempt INTEGER NOT NULL, n INTEGER NOT NULL,
+ body TEXT NOT NULL CHECK(json_valid(body)),
+ PRIMARY KEY(day,part)
+) WITHOUT ROWID;
