@@ -13,13 +13,18 @@ export async function tick(db,universe,stamp,get=observe,delay=ms=>new Promise(r
  if(codes.length<4000||codes.length>5000)throw Error('unexpected size');
  const prior=await db.prepare('SELECT part,stamp,state,attempt FROM trial_quote_batch WHERE day=? ORDER BY part').bind(day).all();
  const rows=prior.results;
- if(rows.filter(r=>r.state==='error').length>=3)return;
+ const failed=rows.filter(r=>r.state==='error');
+ // A failed second attempt cannot be published. Do not spend the remaining calls.
+ if(failed.some(r=>r.attempt>=2))return;
+ const cooling=failed.length>=3;
+ if(cooling&&stamp-Math.max(...failed.map(r=>r.stamp))<900000)return;
  if(rows.some(r=>r.state==='stop'||(r.state==='running'&&stamp-r.stamp<180000)))return;
  const parts=Math.ceil(codes.length/size);
  const done=new Map(rows.map(r=>[r.part,r]));
  let part=0;
  while(part<parts&&done.has(part))part++;
- if(part===parts){
+ if(cooling)part=failed[0].part;
+ else if(part===parts){
   const retry=rows.find(r=>['running','error'].includes(r.state)&&r.attempt<2&&stamp-r.stamp>=300000);
   if(!retry)return;
   part=retry.part;

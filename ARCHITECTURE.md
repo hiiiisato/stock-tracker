@@ -501,7 +501,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 夜間試算 | `trial_analysis_input` | 当日終値と財務の結合結果。確定後に再生成可能な中間行のみ解放 |
 | 試用画面 | `trial_analysis_page` `trial_analysis_ready` | 日付・財務観測日別に全件確認後に表示可能。原本・過去版は保持 |
 | 照合 | `trial_quote_audit` | 公開前の翌営業日以降のJPX終値との比較。観測原本を上書きしない |
-| 日次観測 | `trial_quote_batch` | 取引日・分割番号単位の未確定OHLCV、状態、試行数。初回は next/schema.sql を新D1でのみ適用 |
+| 日次観測 | `trial_quote_batch` | 取引日・分割番号単位の未確定OHLCV、状態、試行数。通信障害3組で15分休止、再試行も失敗した場合やアクセス拒否時は当日停止。初回は next/schema.sql を新D1でのみ適用 |
 
 ## DBテーブル（stock_tracker）
 

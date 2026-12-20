@@ -50,3 +50,24 @@ test('JPX check is idempotent and excludes held, missing and unconfirmed values'
  assert.equal(read().length,1);
  assert.deepEqual({...read()[0]},{day:'2026-12-18',stamp:t,compared:2,matched:1,no_reference:1,withheld:1});
 });
+test('three transient failures cool down before recovery without losing partial quotes',async()=>{
+ const d=db(), seen=new Set();
+ let errors=0;
+ const get=async code=>{
+  if(errors<3&&code.endsWith('1')){errors++;throw Error('timeout')}
+  if(seen.has(code))throw Error('duplicate');
+  seen.add(code);return {code,state:'observed'};
+ };
+ const run=i=>tick(d,u,t+i*60000,get,()=>{});
+ for(let i=0;i<17;i++)await run(i);
+ assert.equal(errors,3);assert.equal(seen.size,3);
+ await run(17);assert.equal(seen.size,22);assert.ok(seen.has('1001'));
+ for(let i=18;i<225;i++)await run(i);
+ assert.equal(seen.size,4001);
+ assert.equal(d.sqlite.prepare("SELECT count(*) n FROM trial_quote_batch WHERE attempt=2 AND state='done'").get().n,3);
+});
+test('persistent outage cannot create a retry loop',async()=>{
+ const d=db();let calls=0;
+ for(let i=0;i<295;i++)await tick(d,u,t+i*60000,async()=>{calls++;throw Error('http 503')});
+ assert.equal(calls,4);
+});
