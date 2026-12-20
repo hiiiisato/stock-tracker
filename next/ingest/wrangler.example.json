@@ -1,0 +1,31 @@
+{
+  "name": "stock-review-ingest",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-18",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    "crons": [
+      "* * * * *"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "stock-review-daily",
+      "database_id": "REPLACE_WITH_TRIAL_D1"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "STAGE",
+      "id": "REPLACE_WITH_TRIAL_KV"
+    }
+  ],
+  "observability": {
+    "enabled": false
+  }
+}
