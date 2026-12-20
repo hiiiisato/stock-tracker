@@ -20,6 +20,12 @@ J-Quants 無料枠・EDINET）のみで構成。
 
 ## DB設計の目的とメンテナンス契約
 
+読取量の制御　price_stats の52週（380暦日）と年初来の高安は、
+price_history の close と adj_close が同じ公開調整値である契約のもと、移動平均用の
+500暦日読取に集約する。高安には0を含め、境界値0は従来どおりNULL。移動平均には正値だけを渡す。
+最新のスクリーニングは idx_screening_ready から最新日を先に取得し、ready がない場合に互換履歴を利用する。日付候補の互換読取も最初の ready より前に限定する。スキーマ・公開版・実行順・履歴保持は変更しない。
+
+
 この節は、テーブル名の一覧ではなく「なぜその層を分けるのか」を示す恒久的なデータ契約である。
 DB構造、取得元の優先順位、正本、公開ビュー、品質状態、バッチ順序のいずれかを変える場合は、
 コード・マイグレーション・テストと**同じコミットでこの節と下のDBテーブル表を更新する**。
@@ -511,9 +517,9 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 財務派生 | `forecast_metrics` | forecast_metrics.py（`per_share_fact_projections`の検証済みEPS/BPSと会社予想純利益から、単一固定式で予想EPS/ROEを再生成。TOKYO PRO MARKETは`not_applicable`） |
 | 現在価値指標 | `valuation_metrics_current` | valuation_metrics.py（入力はaction digestで結合し、出力は現在のprice version/action digest/target basisを持つEPS/BPS/DPS/PER/PBR/利回り/時価総額） |
 | 再計算・適用範囲 | `corporate_action_projection_state` / `data_coverage_state` | consumerごとの必要/completed digestと、新規上場待ち・対象外市場・品質保留を欠損と区別 |
-| 指標 | `price_stats` / `price_stats_current` | compute_price_stats（最新値と元の価格版。参照ビューは公開価格と版が一致する指標だけを返す） |
+| 指標 | `price_stats` / `price_stats_current` | compute_price_stats（52週・年初来の高安も同一読取で集計。最新値と元の価格版。参照ビューは公開価格と版が一致する指標だけを返す） |
 | 指標 | `price_stats_history` / `price_stats_history_current` / `screening_metrics_current` | compute_stats_history.py（週次PIT履歴・価格版整合ビュー・最新完成行ビュー。式版を保存） |
-| スクリーニング公開版 | `screening_snapshots` | screening_snapshot.py / compute_stats_history.py（日付・内容digest・式版・品質件数・圧縮済み共通API行。全1行を原子的に保存し、`ready`のみ公開。失敗時は前回版を維持） |
+| スクリーニング公開版 | `screening_snapshots` | screening_snapshot.py / compute_stats_history.py（日付・内容digest・式版・品質件数・圧縮済み共通API行。最新日はready索引から取得。日付・版IDを応答と一緒にキャッシュ。全1行を原子的に保存し、`ready`のみ公開。失敗時は前回版を維持） |
 | 指標 | `stock_metrics_history` | 旧方式（archive/compute_metrics_history.py）。現役コードから参照なし・更新停止 |
 | 分析 | `theoretical_values` | compute_theoretical.py |
 | 分析 | `rankings` `swing_scores` `price_events` | 各計算モジュール |

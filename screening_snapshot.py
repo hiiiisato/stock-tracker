@@ -382,7 +382,11 @@ def available_snapshot_dates(cur) -> list[date]:
     ready = _ready_runs(cur)
     ready_dates = {r[1] for r in ready}
     try:
-        cur.execute("SELECT DISTINCT snapshot_date FROM price_stats_history_current ORDER BY snapshot_date")
+        query = "SELECT DISTINCT snapshot_date FROM price_stats_history_current"
+        if ready_dates:
+            cur.execute(query + " WHERE snapshot_date < %s ORDER BY snapshot_date", (min(ready_dates),))
+        else:
+            cur.execute(query + " ORDER BY snapshot_date")
         history_dates = {r[0] for r in cur.fetchall()}
     except Exception as error:
         if _is_missing_table(error):
@@ -437,7 +441,21 @@ def load_snapshot(
     *,
     current: bool = False,
 ) -> tuple[date | None, list[dict[str, Any]], str | None]:
-    dates = available_snapshot_dates(cur)
+    # Once ready dates exist, compatibility history is strictly older. Use
+    # idx_screening_ready for the current page without enumerating history.
+    dates = []
+    if current or requested_date is None:
+        try:
+            cur.execute("SELECT snapshot_date FROM screening_snapshots "
+                        "WHERE status='ready' ORDER BY snapshot_date DESC LIMIT 1")
+            row = cur.fetchone()
+            if row:
+                dates = [row[0]]
+        except Exception as error:
+            if not _is_missing_table(error):
+                raise
+    if not dates:
+        dates = available_snapshot_dates(cur)
     if not dates:
         return None, [], None
     if current or requested_date is None:

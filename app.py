@@ -9594,7 +9594,8 @@ def api_screen():
     key = "api_screen_data"
     cached = _get(key)
     if cached:
-        return cached, 200, {"Content-Type": "application/json"}
+        payload, headers = cached
+        return payload, 200, headers
     from screening_snapshot import load_snapshot
     conn = get_conn(); cur = conn.cursor()
     try:
@@ -9602,12 +9603,12 @@ def api_screen():
     finally:
         cur.close(); conn.close()
     payload = _json.dumps(results, ensure_ascii=False)
-    _set(key, payload)
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "X-Screen-Read": "ready-first"}
     if snapshot_date:
         headers["X-Screen-Snapshot-Date"] = str(snapshot_date)
     if snapshot_id:
         headers["X-Screen-Snapshot-Id"] = snapshot_id
+    _set(key, (payload, headers))
     return payload, 200, headers
 
 

@@ -589,6 +589,11 @@ def compute_stock_stats(prices, w52_pair, ytd_pair, nikkei_1m_chg, fm):
     )
 
 
+def price_extrema(pair: tuple[float, float] | None, value: float) -> tuple[float, float]:
+    """Include zero like SQL MAX/MIN. The consumer converts a zero bound to NULL."""
+    return (value, value) if pair is None else (max(pair[0], value), min(pair[1], value))
+
+
 def run() -> int:
     _ensure_table()
 
@@ -608,37 +613,29 @@ def run() -> int:
     from price_store import iter_price_rows
     data: dict[str, list] = defaultdict(list)
     price_versions = {}
+    # price_history exposes the same adjusted series as close and adj_close.
+    # Both windows fit inside the 500 days already needed by the moving averages.
+    start52 = as_of - timedelta(days=380)
+    jan1 = as_of.replace(month=1, day=1)
+    w52, ytd_map = {}, {}
     for code, dt, close, high, low, vol, raw_close, *extra in iter_price_rows(
-            cur,("code","date","close","high","low","volume","raw_close","raw_volume","price_version"),since=date_from):
+            cur,("code","date","close","high","low","volume","raw_close","raw_volume","price_version"),since=date_from, positive_only=False):
+        if close is None:
+            continue
+        value = float(close)
+        if dt >= start52:
+            w52[code] = price_extrema(w52.get(code), value)
+        if dt >= jan1:
+            ytd_map[code] = price_extrema(ytd_map.get(code), value)
+        if value <= 0:
+            continue
         raw_volume = extra[0] if extra else vol
         price_versions[code] = extra[1] if len(extra) > 1 else None
         data[code].append((dt, float(close), float(high or close), float(low or close), float(vol or 0), float(raw_close or close), int(raw_volume or 0)))
 
-    # 52週高値・安値（調整済価格で取得）
-    date_from_52w = (as_of - timedelta(days=380)).strftime("%Y-%m-%d")
-    cur.execute("""
-        SELECT code,
-               MAX(COALESCE(adj_close, close)),
-               MIN(COALESCE(adj_close, close))
-        FROM price_history
-        WHERE date >= %s AND close IS NOT NULL
-        GROUP BY code
-    """, (date_from_52w,))
-    w52 = {r[0]: (float(r[1]) if r[1] else None, float(r[2]) if r[2] else None)
-           for r in cur.fetchall()}
-
-    # 年初来高値・安値（当年1月1日以降）
-    ytd_from = f"{as_of.year}-01-01"
-    cur.execute("""
-        SELECT code,
-               MAX(COALESCE(adj_close, close)),
-               MIN(COALESCE(adj_close, close))
-        FROM price_history
-        WHERE date >= %s AND close IS NOT NULL
-        GROUP BY code
-    """, (ytd_from,))
-    ytd_map = {r[0]: (float(r[1]) if r[1] else None, float(r[2]) if r[2] else None)
-               for r in cur.fetchall()}
+    for window in (w52, ytd_map):
+        for code, (hi, lo) in window.items():
+            window[code] = (hi or None, lo or None)
 
     # 日経平均 1ヶ月前の終値（25営業日 ≒ 40カレンダー日前に最も近いデータ）
     nk_from = (as_of - timedelta(days=60)).strftime("%Y-%m-%d")
