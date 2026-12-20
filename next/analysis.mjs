@@ -1,3 +1,4 @@
+import {priorClose} from './breadth.mjs';
 import {signals,append,dayNumber} from './technical.mjs';
 import {valuation,rounded} from './valuation.mjs';
 const bind=(db,sql,...args)=>db.prepare(sql).bind(...args);
@@ -53,7 +54,7 @@ export async function prepare(db,day,fin,expectedParts){
   ]);
  return true;
 }
-export async function step(db,day,fin,tick){
+export async function step(db,day,fin,tick,prior){
  const page=await bind(db,`SELECT i.part,i.body,date(i.fin,'-18 months') cutoff
  FROM trial_analysis_input i LEFT JOIN trial_analysis_page p USING(day,fin,part)
  WHERE i.day=? AND i.fin=? AND p.part IS NULL ORDER BY i.part LIMIT 1`,day,fin).first();
@@ -72,6 +73,7 @@ export async function step(db,day,fin,tick){
    if(!stored)return row;
    const tape=JSON.parse(stored.tape);
    if(stored.day>=day)throw Error('conflicting version');
+   if(prior)row[27]=priorClose(tape,dayNumber(prior));
    append(tape,d,price,high,volume);
    updated[code]=tape;
    const sig=signals(tape,d,row);
@@ -97,11 +99,11 @@ export async function step(db,day,fin,tick){
  AND (SELECT count(DISTINCT json_extract(j.value,'$[0]')) FROM trial_analysis_page p CROSS JOIN json_each(p.body) j WHERE day=?1 AND fin=?2)=sum(n)`,day,fin,tick).run();
  return meta.changes?'ready':'held';
 }
-export async function nightly(db,day,stamp,parts){
+export async function nightly(db,day,stamp,parts,prior){
  if(await bind(db,'SELECT 1 FROM trial_analysis_ready WHERE day=? AND fin=?',day,day).first())return;
  if(!await bind(db,'SELECT 1 FROM trial_analysis_input WHERE day=? AND fin=? LIMIT 1',day,day).first()
     && !await prepare(db,day,day,parts))return;
- const state=await step(db,day,day,stamp);
+ const state=await step(db,day,day,stamp,prior);
  if(state==='ready'){
   // Only discard the reproducible join. Both independent sources and results remain.
   await bind(db,'DELETE FROM trial_analysis_input WHERE day=? AND fin=?',day,day).run();
