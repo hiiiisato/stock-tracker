@@ -1,3 +1,4 @@
+import {filingTick} from './filing-job.mjs';
 import { feedTick } from './feeds.mjs';
 import { reports } from './report.mjs';
 import { parsePage } from './parse.mjs';
@@ -169,7 +170,7 @@ export async function tick(env, now) {
     `SELECT * FROM daily_job WHERE state IN ('queued','reading','checking') AND due<=? ORDER BY day DESC LIMIT 1`,
     now,
   ).first();
-  if (!job) return;
+  if (!job) return 'idle';
   // A killed invocation leaves a durable attempt and does not restart endlessly.
   const claim = await stmt(
     db,
@@ -215,6 +216,6 @@ export default {
       (await feedTick(env.DB, event.scheduledTime))
     )
       return;
-    await tick(env, event.scheduledTime);
+    if(await tick(env,event.scheduledTime)==='idle')await filingTick(env.DB,event.scheduledTime);
   },
 };

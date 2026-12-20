@@ -27,3 +27,6 @@
 ## 決算短信のローカル照合
 
 filings.py は検証用。リポジトリ内の financials_tdnet の解析関数だけを再利用しDBに接続しない。原本ごとに parse した後、compare で同時刻・同期間・同種類の一致値を一つにまとめる。累計は単独四半期に変換せず、予想も実績に書き込まない。期間異常・REIT・競合は保留。日次自動反映には未接続。
+
+## 試用環境の決算短信
+ingest で npm ci --ignore-scripts を行う。statements.sql を試用D1へ一度だけ適用。旧版Pythonは比較用。自動取得は filing-job.mjs、抽出処理は statements.mjs。資料の表示に限定し、理論株価への採用には追加照合が必要。既存の年次指標と会社予想を混ぜない。

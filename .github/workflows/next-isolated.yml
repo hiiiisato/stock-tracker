@@ -16,4 +16,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - run: npm ci --ignore-scripts --prefix next/ingest
       - run: node --test next/*.test.mjs next/ingest/*.test.mjs
