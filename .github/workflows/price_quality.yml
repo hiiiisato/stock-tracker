@@ -2,6 +2,7 @@ name: 価格データの回帰検証
 
 on:
   push:
+    branches-ignore: ['codex/forecast-connectivity-20261223']
   pull_request:
   workflow_dispatch:
 

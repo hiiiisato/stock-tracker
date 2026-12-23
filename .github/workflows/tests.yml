@@ -24,6 +24,34 @@ jobs:
       EDINETDB_API_KEY: test
 
     steps:
+      - name: Check public forecast page formats
+        if: github.event_name == 'push' && github.ref == 'refs/heads/codex/forecast-connectivity-20261223'
+        timeout-minutes: 1
+        run: |
+          python3 - <<'PY'
+          from urllib.request import build_opener, HTTPRedirectHandler, Request
+          from urllib.error import HTTPError
+
+          class Direct(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          client = build_opener(Direct)
+          for name, url, markers in [
+              ("Minkabu", "https://minkabu.jp/stock/7203/analyst_consensus", ("7203", "予想株価", "強気売り")),
+              ("IFIS", "https://kabuyoho.ifis.co.jp/index.php?action=tp1&sa=report&bcode=7203", ("7203", "経常利益", "コンセンサス予想")),
+          ]:
+              try:
+                  req = Request(url, headers={"User-Agent": "stock-tracker/1.0", "Accept-Language": "ja"})
+                  with client.open(req, timeout=12) as response:
+                      html = response.read(600000).decode("utf-8", errors="replace")
+                      print(name, response.status, "format", all(m in html for m in markers))
+              except HTTPError as exc:
+                  print(name, exc.code, "format", False)
+              except Exception:
+                  print(name, "transport failure")
+          PY
+
       - name: Checkout
         uses: actions/checkout@v7
 
