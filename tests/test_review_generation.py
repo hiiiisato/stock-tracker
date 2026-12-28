@@ -141,3 +141,14 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(quota_window(response),'day,minute')
         response.json.side_effect=ValueError('private')
         self.assertEqual(quota_window(response),'unknown')
+
+    def test_video_model_inherits_legacy_output_contract(self):
+        import youtube_insights as yt
+        from review_generate import VideoModel
+        model=VideoModel(2)
+        self.assertEqual(model.settings([{'fileData':{}}]),{'mediaResolution':'MEDIA_RESOLUTION_LOW'})
+        self.assertEqual(model.settings([{'text':'report'}])['responseJsonSchema'],yt.AGGREGATE_JSON_SCHEMA)
+        self.assertEqual(model.parse('json {"test":1}'),{'test':1})
+        with self.assertRaises(ValueError):
+            model.parse('not json')
+        self.assertNotIn('mediaResolution',Model(1).settings([]))

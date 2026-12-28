@@ -69,11 +69,17 @@ class Model:
         self.after_video=bool(video)
         return self.generate(parts)
 
+    def settings(self, parts):
+        return {'responseMimeType':'application/json','temperature':0.1}
+
+    def parse(self, text):
+        return json.loads(text)
+
     def generate(self,parts: list) -> dict:
         for attempt in range(2):
             res=requests.post('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
                 headers={'x-goog-api-key':os.environ['GEMINI_API_KEY']},allow_redirects=False,timeout=150,
-                json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json','temperature':0.1}})
+                json={'contents':[{'parts':parts}],'generationConfig':self.settings(parts)})
             if res.status_code not in (500,502,503,504) or attempt or getattr(self,'retried',False):
                 break
             print('temporary model response',res.status_code,flush=True)
@@ -88,7 +94,23 @@ class Model:
         result=res.json()['candidates'][0]
         if result.get('finishReason')!='STOP':
             raise ValueError('truncated')
-        return json.loads(''.join(p.get('text','') for p in result['content']['parts'] if not p.get('thought')))
+        return self.parse(''.join(p.get('text','') for p in result['content']['parts'] if not p.get('thought')))
+
+
+class VideoModel(Model):
+    def settings(self,parts):
+        import youtube_insights as yt
+        config={'mediaResolution':'MEDIA_RESOLUTION_LOW'}
+        if not any('fileData' in p for p in parts):
+            config.update(responseMimeType='application/json',responseJsonSchema=yt.AGGREGATE_JSON_SCHEMA)
+        return config
+
+    def parse(self,text):
+        import youtube_insights as yt
+        obj=yt._parse_json(text)
+        if not isinstance(obj,dict):
+            raise ValueError('invalid response')
+        return obj
 
 
 def funds(today, api=call):
@@ -239,8 +261,13 @@ def videos(now, kind, model, api=call, cached_only=False):
         if failures:
             raise ValueError('retry')
         return
+    # Use the same seven inputs, order and text limits as the legacy aggregator.
+    material=[dict(channel=x['channel'],title=x['title'][:300],market=str(x['market'])[:500],
+                   stance=str(x.get('stance') or '')[:300],themes=(x.get('themes') or [])[:6],
+                   stocks=x.get('stocks') or [],
+                   key_points=[str(k)[:200] for k in (x.get('key_points') or [])[:10]]) for x in digest]
     prompt=(yt.DAILY_PROMPT if daily else yt.WEEKLY_PROMPT).replace('{n}',str(len(digest))).replace(
-        '{videos}',json.dumps(digest,ensure_ascii=False))
+        '{videos}',json.dumps(material,ensure_ascii=False))
     provisional=not model.left or cached_only
     if not provisional:
         try:
@@ -283,7 +310,8 @@ def main():
     elif mode=='ai':
         decision(Model(1))
     elif mode in ('daily','weekly'):
-        videos(now,mode,Model(7 if mode=='daily' else 13))
+        import youtube_insights as yt
+        videos(now,mode,VideoModel(1+(yt.DAILY_MAX_ANALYZE if mode=='daily' else yt.MAX_ANALYZE)))
     else:
         raise ValueError('mode')
 
