@@ -29,7 +29,8 @@ def api(url, key, body=None, retry=None):
     except HTTPError as error:
         if retry and error.code == 409 and error.headers.get("x-line-accepted-request-id"):
             return {"duplicate": True}
-        raise
+        stage = url.rsplit("/", 1)[-1]
+        raise SystemExit(f"Notification stopped: {stage} HTTP {error.code}") from None
 
 
 def run(mode, env, now, call=api):
@@ -37,8 +38,8 @@ def run(mode, env, now, call=api):
         raise ValueError()
     base = env["REVIEW_BASE_URL"]
     key = env["REVIEW_STATUS_KEY"]
-    channel = env["LINE_CHANNEL_ACCESS_TOKEN"]
-    recipient = env["LINE_USER_ID"]
+    channel = env["LINE_CHANNEL_ACCESS_TOKEN"].strip()
+    recipient = env["LINE_USER_ID"].strip()
     if not (re.fullmatch(r"https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev", base)
             and re.fullmatch("[a-f0-9]{64}", key) and channel
             and re.fullmatch("U[a-fA-F0-9]{32}", recipient)):

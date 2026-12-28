@@ -78,7 +78,7 @@ class Notification(unittest.TestCase):
     def test_duplicate(self, opener):
         headers = {}
         opener.return_value.open.side_effect = HTTPError(r.LINE+"push",409,"",headers,None)
-        with self.assertRaises(HTTPError):
+        with self.assertRaisesRegex(SystemExit, "push HTTP 409"):
             r.api(r.LINE+"push","key",{},"retry")
         headers["x-line-accepted-request-id"] = "accepted"
         self.assertTrue(r.api(r.LINE+"push","key",{},"retry")["duplicate"])
