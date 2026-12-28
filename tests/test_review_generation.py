@@ -124,3 +124,20 @@ class GenerationTests(unittest.TestCase):
         videos(stamp,'weekly',engine,api)
         self.assertEqual(len(saved),2)
         self.assertFalse(saved[1]['provisional'])
+
+    @patch.dict('os.environ',{'REVIEW_FREE_CONFIRMED':'yes'})
+    @patch('review_generate.time.sleep')
+    def test_separate_video_calls_and_aggregation(self,sleep):
+        from review_generate import quota_window
+        engine=Model(3)
+        engine.generate=Mock(return_value={})
+        engine('a','abcdefghijk')
+        engine('b','abcdefghijk')
+        engine('c')
+        self.assertEqual([c.args for c in sleep.call_args_list],[(20,),(20,)])
+        response=Mock()
+        response.json.return_value={'error':{'details':[{'violations':[
+            {'quotaId':'RequestsPerDayPerProject-private'},{'quotaId':'TokensPerMinutePerProject'}]}]}}
+        self.assertEqual(quota_window(response),'day,minute')
+        response.json.side_effect=ValueError('private')
+        self.assertEqual(quota_window(response),'unknown')

@@ -36,6 +36,21 @@ def diagnosis(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def quota_window(response) -> str:
+    # Never print API error messages, request data or unrecognised identifiers.
+    windows=set()
+    try:
+        for detail in response.json()['error']['details']:
+            for rule in detail.get('violations',[]):
+                name=rule.get('quotaId','').lower()
+                for unit in ('minute','day','hour'):
+                    if 'per'+unit in name:
+                        windows.add(unit)
+    except (TypeError,ValueError,AttributeError,KeyError):
+        pass
+    return ','.join(sorted(windows)) or 'unknown'
+
+
 class Model:
     def __init__(self, cap: int):
         self.left=cap
@@ -49,6 +64,9 @@ class Model:
             if not re.fullmatch(r'[-\w]{11}',video,re.ASCII):
                 raise ValueError('id')
             parts.insert(0,{'fileData':{'fileUri':'https://www.youtube.com/watch?v='+video}})
+        if getattr(self,'after_video',False):
+            time.sleep(20)
+        self.after_video=bool(video)
         return self.generate(parts)
 
     def generate(self,parts: list) -> dict:
@@ -62,6 +80,8 @@ class Model:
             self.retried=True
             time.sleep(8)
         if res.status_code!=200:
+            if res.status_code==429:
+                print('quota window',quota_window(res),flush=True)
             if res.status_code in (403,429):
                 self.left=0
             raise RuntimeError('model '+str(res.status_code))
@@ -166,7 +186,7 @@ def videos(now, kind, model, api=call, cached_only=False):
             if not start<=datetime.fromisoformat(stamp.replace('Z','+00:00'))<=end or yt.SKIP_TITLE.search(title):
                 continue
             items[vid]=dict(title=title,channel=name,id=vid,published=stamp)
-            if name in channels and take<2:
+            if name in channels and take<(yt.DAILY_MAX_PER_CHANNEL if daily else yt.MAX_PER_CHANNEL):
                 picked.append(vid)
                 take+=1
     ids=list(items)
@@ -241,8 +261,8 @@ def videos(now, kind, model, api=call, cached_only=False):
     if not all(isinstance(out.get(k),str) and out[k].strip() for k in ('summary','report_md')):
         raise ValueError('summary')
     data={k:out.get(k) for k in ('summary','report_md','hot_stocks','hot_themes','consensus','divergence')}
-    if missing or channels-refreshed:
-        data['summary']=f'一部集計　未分析{missing}本・未再確認{len(channels-refreshed)}チャンネル。'+data['summary']
+    if channels-refreshed:
+        data['summary']=f'一部集計　未再確認{len(channels-refreshed)}チャンネル。'+data['summary']
     data.update(day=str(day),provisional=provisional,videos=[{k:v[k] for k in ('id','title','channel','published','market')} for v in digest],
                 missingChannels=len(channels-refreshed),unavailable=missing,requested=len(set(picked)))
     api('publish',k=kind,data=data,previous=prev.get('day'))
