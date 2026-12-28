@@ -1,0 +1,57 @@
+name: 新サイト資料更新
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [funds, daily, weekly, ai]
+        required: true
+  schedule:
+    - cron: '7 21 4,5,14,15,24,25 * *'
+    - cron: '12 10,14 * * 1-5'
+    - cron: '25 13 * * 0'
+    - cron: '42 20 * * 0'
+    - cron: '37 11,14 * * 1-5'
+    - cron: '13 21 * * 1-5'
+permissions:
+  contents: read
+concurrency:
+  group: generation-${{ inputs.mode || github.event.schedule }}
+  cancel-in-progress: false
+jobs:
+  generate:
+    if: github.ref == 'refs/heads/master' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    env:
+      MODE: ${{ inputs.mode || (startsWith(github.event.schedule, '7 ') && 'funds') || (startsWith(github.event.schedule, '12 ') && 'daily') || (endsWith(github.event.schedule, ' 0') && 'weekly') || 'ai' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests pymysql python-dotenv pdfplumber
+      - name: Generate from independent data
+        env:
+          REVIEW_DELIVERY_KEY: ${{ secrets.REVIEW_DELIVERY_KEY }}
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
+          REVIEW_FREE_KEY_DIGEST: ${{ secrets.REVIEW_FREE_KEY_DIGEST }}
+          GEMINI_API_KEY: ${{ env.MODE != 'funds' && secrets.GEMINI_API_KEY || '' }}
+          JQUANTS_API_KEY: unused
+          TIDB_HOST: localhost.invalid
+          TIDB_USER: unused
+          TIDB_PASSWORD: unused
+          TZ: Asia/Tokyo
+        run: |
+          if [ "$MODE" != funds ]; then
+            python - <<'PYTHON'
+          import hashlib, hmac, os
+          key = os.environ["GEMINI_API_KEY"]
+          if not key or not hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), os.environ["REVIEW_FREE_KEY_DIGEST"]):
+              raise SystemExit("Free project key not verified")
+          PYTHON
+            export REVIEW_FREE_CONFIRMED=yes
+          fi
+          python review_generate.py
