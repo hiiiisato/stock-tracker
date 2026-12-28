@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch, Mock
 
-from review_generate import JST, Model, videos, decision
+from review_generate import diagnosis, JST, Model, videos, decision
 from review_sim import simulate, fill
 from review_monthly import extract
 
@@ -16,6 +16,12 @@ class GenerationTests(unittest.TestCase):
             extract('obune_japan', text.replace('会社9', '会社8'))
         with self.assertRaises((ValueError, KeyError)):
             extract('obune_japan', text.replace('1.00%', ''))
+
+    def test_diagnostics_do_not_leak_content(self):
+        self.assertEqual(diagnosis(RuntimeError('model 503')), 'model 503')
+        self.assertEqual(diagnosis(RuntimeError('generation 409')), 'generation 409')
+        self.assertEqual(diagnosis(RuntimeError('model 503 confidential')), 'RuntimeError')
+        self.assertEqual(diagnosis(ValueError('secret')), 'ValueError')
 
     def test_fills(self):
         bar=dict(o=100,h=104,l=94)

@@ -27,6 +27,15 @@ def call(action: str, **args):
     return res.json()
 
 
+def diagnosis(exc: Exception) -> str:
+    # No URL, prompt, video identifiers or raw exception text in the public log.
+    if type(exc) is RuntimeError and re.fullmatch(r'(generation|model) [1-5][0-9]{2}',str(exc)):
+        return str(exc)
+    if type(exc) is ValueError and str(exc) in ('clip','truncated','summary','request size'):
+        return str(exc)
+    return type(exc).__name__
+
+
 class Model:
     def __init__(self, cap: int):
         self.left=cap
@@ -49,6 +58,7 @@ class Model:
                 json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json','temperature':0.1}})
             if res.status_code not in (500,502,503,504) or attempt or getattr(self,'retried',False):
                 break
+            print('temporary model response',res.status_code,flush=True)
             self.retried=True
             time.sleep(8)
         if res.status_code!=200:
@@ -80,6 +90,7 @@ def funds(today, api=call):
 def decision(model, api=call):
     ready=api('start')
     if not ready:
+        print('No new confirmed session')
         return
     dh=dict(day=ready['day'],fin=ready['fin'])
     rows,bars,signals={},{},{}
@@ -107,6 +118,7 @@ def decision(model, api=call):
         histories.update(api('history',ids=ids[i:i+12],**dh))
     result=simulate(ready['state'],ready['day'],rows,bars,signals,model,histories,context)
     api('publish',k='ai',previous=ready['previous'],data=result,**dh)
+    print('Simulation saved')
 
 
 def videos(now, kind, model, api=call):
@@ -149,7 +161,16 @@ def videos(now, kind, model, api=call):
             if start<=datetime.fromisoformat(x['published'].replace('Z','+00:00'))<=end:
                 cache[x['id']]=x
     failures=0
-    picked=sorted(set(picked),key=lambda v:items[v]['published'],reverse=True)
+    picked=sorted(set(picked),key=lambda v:(items[v]['published'],v),reverse=True)
+    # Keep the weekly budget shared with the original account. Do not repeat
+    # inference for any clip already present in the previous report.
+    if str(day)==prev.get('day'):
+        pending=[v['id'] for v in prev['videos'] if v['id'] not in cache]
+        for i in range(0,len(pending),40):
+            for clip in api('clips',ids=pending[i:i+40]):
+                cache[clip['id']]=clip
+        if any(vid not in cache for vid in pending):
+            raise ValueError('clip cache incomplete')
     for vid in picked:
         if vid in cache or model.left<=1:
             continue
@@ -162,16 +183,12 @@ def videos(now, kind, model, api=call):
             api('publish',k='clip:'+vid,data=data,previous=None)
             cache[vid]=data
         except Exception as exc:
-            print('clip unavailable',type(exc).__name__)
+            print('clip unavailable',diagnosis(exc),flush=True)
             failures+=1
     missing=sum(vid not in cache for vid in picked)
-    if str(day)==prev.get('day'):
-        pending=[v['id'] for v in prev['videos'] if v['id'] not in cache]
-        for i in range(0,len(pending),40):
-            for clip in api('clips',ids=pending[i:i+40]):
-                cache[clip['id']]=clip
     digest=sorted((x for x in cache.values() if not daily or x['channel'] in channels),
                   key=lambda x:x['published'],reverse=True)[:100]
+    print('video coverage',kind,'channels',len(refreshed),'analyzed',len(digest),'pending',missing,flush=True)
     if not digest:
         if daily and not picked and channels==refreshed:
             print('No videos in daily window')
