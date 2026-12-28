@@ -4,6 +4,7 @@ from copy import deepcopy
 import math
 
 import ai_fund as old
+from review_finance import fields, progress_note
 
 
 def fill(order: dict, bar: dict, prev: float | None) -> float | None:
@@ -160,10 +161,12 @@ def simulate(previous: dict, day: str, rows: dict, bars: dict, signals: dict, as
         if not accepted:
             continue
         event=next((v['day']+' '+v['title'][:90] for v in (context or {}).get('notices',[]) if v['code']==c),'')
+        fm=fields(r)
         options.append(dict(code=c,name=r[1],tags=accepted,event=event,
                     close=r[2],chg5d=ch,chg25d=s[2],chg75d=change(c,75),rsi14=s[1],dev_high52w=s[6],
-                    vol20_ratio=s[4],turnover_20d=s[5],per=r[4],roe=None if r[11] is None else r[11]*100,
-                    theo_ratio=r[6][0]/r[2] if r[6] else None,op_growth=None))
+                    vol20_ratio=s[4],turnover_20d=s[5],per=fm.get('per',r[4]),roe=fm.get('roe',None if r[11] is None else r[11]*100),
+                    fscore=fm.get('fscore'),
+                    theo_ratio=r[6][0]/r[2] if r[6] else None,op_growth=fm.get('op_growth')))
     options=options[:44]
     allowed={o['code'] for o in options}
     if not allowed and not forced:
@@ -172,7 +175,7 @@ def simulate(previous: dict, day: str, rows: dict, bars: dict, signals: dict, as
     available=cash+sum(rows[x['code']][2]*pos[x['code']][2]*.98 for x in forced)
     prompt=old._build_prompt(state,held,options,day+' 終値。欠損情報を推測しない。強制売却予定 '+','.join(x['code'] for x in forced),
            slots,available,state.get('policy'),str(trades[-4:]),
-           '、'.join((context or {}).get('flows',[])[:5]),'')
+           '、'.join((context or {}).get('flows',[])[:5]),'',prog_map={c:progress_note(rows[c],day) for c in set(pos)|allowed})
     out=ask(prompt)
     if not isinstance(out.get('market_view'),str) or not out.get('market_view') or not out.get('policy') or not isinstance(out.get('sells'),list) or not isinstance(out.get('buys'),list):
         raise ValueError('decision missing')

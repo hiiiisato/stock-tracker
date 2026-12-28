@@ -9,6 +9,7 @@ import requests
 from review_line import JST
 from review_delivery import week_end, feed as rss_feed
 from review_monthly import monthly, fund_watch
+from review_finance import same_close
 from review_sim import simulate, shortlist
 
 
@@ -149,7 +150,7 @@ def decision(model, api=call):
                 bars.update({r['code']:r for r in page if r['state']=='observed'})
             if len(pages)<20:
                 break
-        if any(bars.get(c,{}).get('c')!=r[2] for c,r in rows.items()):
+        if any(not same_close(bars.get(c,{}).get('c'),r[2]) for c,r in rows.items()):
             raise ValueError('quote mismatch')
     context=api('context',**dh)
     ids=list(shortlist(rows,signals,[r[0] for r in ready['state']['pos']]+[o['code'] for o in ready['state'].get('orders',[])]+['1306'],context))
