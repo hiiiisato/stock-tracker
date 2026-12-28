@@ -1,0 +1,68 @@
+import json
+import unittest
+from datetime import datetime, timedelta
+from review_delivery import process, weekly, JST, LINE
+
+
+class Dispatch(unittest.TestCase):
+    def setUp(self):
+        self.env=dict(REVIEW_BASE_URL='https://example.test.workers.dev',
+                      REVIEW_DELIVERY_KEY='d'*64, LINE_USER_ID='U'+'a'*32,
+                      LINE_CHANNEL_ACCESS_TOKEN='fake', REVIEW_CHANNELS='[]')
+        self.now=datetime(2027,1,3,22,10,tzinfo=JST)
+        self.calls=[]
+        self.usage=40
+        self.fail=False
+
+    def call(self,url,key,body=None,retry=None):
+        if url.startswith(LINE):
+            self.assertEqual(key,'fake')
+            if url.endswith('consumption'):
+                return {'totalUsage':self.usage}
+            if url.endswith('quota'):
+                return {'type':'limited','value':200}
+            self.assertEqual(body['to'],self.env['LINE_USER_ID'])
+            self.calls.append(('push',retry))
+            if self.fail:
+                raise TimeoutError()
+            return {}
+        self.assertEqual(key,'d'*64)
+        self.calls.append((body['kind'],body['action']))
+        if body['action']=='inspect':
+            return dict(last=0,pending=False)
+        if body['action']=='next':
+            return dict(id='a'*64,text='【株式分析・新サイト】まとめ',
+                        path={'daily':'/daily/2027-01-01','prices':'/watchlist','weekly':''}[body['kind']])
+        return {}
+
+    def test_cycle(self):
+        process('automatic', self.env,self.now,self.call,lambda *a: {'items':[]})
+        for k in ('daily','weekly','prices'):
+            self.assertIn((k,'ack'),self.calls)
+        self.assertIn(('weekly','publish'),self.calls)
+
+    def test_retry_key_and_ack(self):
+        self.fail=True
+        with self.assertRaises(SystemExit):
+            process('daily',self.env,self.now,self.call)
+        self.assertIn(('daily','fail'),self.calls)
+        self.assertNotIn(('daily','ack'),self.calls)
+        self.fail=False
+        process('daily',self.env,self.now,self.call)
+        keys=[k for a,k in self.calls if a=='push']
+        self.assertEqual(keys[0],keys[1])
+
+    def test_quota(self):
+        for self.usage in [190,None,-1]:
+            with self.assertRaises(SystemExit):
+                process('daily',self.env,self.now,self.call)
+            self.assertEqual(self.calls,[])
+
+    def test_weekly_window(self):
+        rows=[(self.now-timedelta(hours=i),str(i),'半導体') for i in (0,1,2,3,200)]
+        a=weekly(range(10),self.now,lambda _: rows)
+        b=weekly(range(10),self.now+timedelta(hours=8),lambda _: rows)
+        self.assertEqual(a,b)
+        self.assertEqual([v['id'] for v in a['items']],['1','2'])
+        with self.assertRaises(RuntimeError):
+            weekly(range(10),self.now,lambda _: [])

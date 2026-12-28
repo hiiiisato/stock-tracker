@@ -1,0 +1,131 @@
+"""Isolated dispatch. Do not log response bodies, message content or credentials."""
+from datetime import timedelta, datetime
+import json
+import os
+import re
+import uuid
+import xml.etree.ElementTree as ET
+from urllib.request import Request, build_opener
+from review_line import api, JST, LINE, NoRedirect
+
+
+def week_end(now):
+    local = now.astimezone(JST) - timedelta(hours=22)
+    return (local - timedelta(days=(local.weekday()+1) % 7)).date()
+
+
+def feed(channel):
+    if not re.fullmatch(r'UC[-\w]{22}', channel):
+        raise ValueError('channel')
+    url = 'https://www.youtube.com/feeds/videos.xml?channel_id=' + channel
+    request = Request(url, headers={'User-Agent':'StockReviewNotifier/1.0 (GitHub Actions)'})
+    with build_opener(NoRedirect).open(request, timeout=8) as response:
+        root = ET.fromstring(response.read(512000))
+    if not root.tag.endswith('}feed'):
+        raise ValueError('feed')
+    rows = []
+    for entry in root.findall('{*}entry'):
+        if entry.findtext('{*}channelId') != channel:
+            raise ValueError('channel')
+        title = ' '.join(entry.findtext('{*}title').split())
+        if not title or re.search('https?:',title,re.I):
+            continue
+        rows.append((datetime.fromisoformat(entry.findtext('{*}published').replace('Z','+00:00')),
+                     entry.findtext('{*}videoId'), title[:130]))
+    return rows
+
+
+def weekly(channels, now, fetch=feed):
+    if len(set(channels)) != 10:
+        raise ValueError('channels')
+    day = week_end(now)
+    end = datetime(day.year, day.month, day.day, 22, tzinfo=JST)
+    items, good = {}, 0
+    for channel in channels:
+        try:
+            rows = sorted(fetch(channel), reverse=True)
+            good += 1
+        except Exception:
+            continue
+        for dt, video, title in [r for r in rows if end-timedelta(days=8) <= r[0] <= end][:2]:
+            items[video] = {'id':video,'title':title}
+    if not items or good < 8:
+        print('RSS coverage',good,'videos',len(items))
+        raise RuntimeError('coverage')
+    return dict(day=str(day),items=list(items.values()),coverage=good)
+
+
+def process(mode, env, now, call=api, collect=weekly):
+    base = env['REVIEW_BASE_URL']
+    key = env['REVIEW_DELIVERY_KEY']
+    channel = env['LINE_CHANNEL_ACCESS_TOKEN'].strip()
+    to = env['LINE_USER_ID'].strip()
+    if not (re.fullmatch(r'https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev',base)
+            and re.fullmatch('[a-f0-9]{64}',key) and channel and re.fullmatch('U[a-fA-F0-9]{32}',to)):
+        raise ValueError('config')
+
+    def send(kind, action, **fields):
+        return call(base+'/internal/line-delivery',key,dict(kind=kind,action=action,**fields))
+
+    kinds = ('daily','prices','weekly')
+    if mode == 'inspect':
+        for kind in kinds:
+            send(kind,'inspect')
+        return 'ledger ready'
+    if mode == 'feeds':
+        data = collect(json.loads(env['REVIEW_CHANNELS']), now)
+        print('RSS coverage',data['coverage'],'videos',len(data['items']))
+        return 'feeds ready'
+    if mode not in ('daily','automatic'):
+        raise ValueError('mode')
+    failures = []
+    local = now.astimezone(JST)
+    for kind in (kinds if mode == 'automatic' else ('daily',)):
+        try:
+            if kind == 'weekly':
+                week = week_end(now)
+                end = datetime(week.year,week.month,week.day,22,tzinfo=JST)
+                status = send(kind,'inspect')
+                if (str(week)>='2026-12-28' and local-end < timedelta(hours=18)
+                        and not status['pending'] and (status['last'] or 0)<end.timestamp()*1000):
+                    send(kind,'publish',**collect(json.loads(env['REVIEW_CHANNELS']),now))
+            quota = call(LINE+'quota',channel)
+            used = call(LINE+'quota/consumption',channel)['totalUsage']
+            cap = quota.get('value')
+            if (quota.get('type')!='limited' or type(cap) is not int or type(used) is not int
+                    or used<0 or min(cap,200)-used<=10):
+                raise RuntimeError('quota')
+            item = send(kind,'next')
+            if item.get('empty'):
+                continue
+            token = item['id']
+            msg = item['text']
+            if not re.fullmatch('[0-9a-f]{64}',token) or not msg.startswith('【株式分析・新サイト】'):
+                raise ValueError('payload')
+            path = item['path']
+            if not (kind=='daily' and re.fullmatch(r'/daily/\d{4}-\d\d-\d\d',path)
+                    or kind=='prices' and path=='/watchlist' or kind=='weekly' and not path):
+                raise ValueError('route')
+            if path:
+                msg += '\n'+base+path
+            if len(msg.encode('utf-16-le'))>10000:
+                raise ValueError('length')
+            retry = str(uuid.uuid5(uuid.NAMESPACE_URL,base+'/delivery/'+token))
+            try:
+                call(LINE+'push',channel,{'to':to,'messages':[{'type':'text','text':msg}]},retry)
+            except (Exception,SystemExit):
+                send(kind,'fail',id=token)
+                raise
+            send(kind,'ack',id=token)
+        except (Exception,SystemExit) as exc:
+            failures.append(kind+' '+type(exc).__name__)
+    if failures:
+        raise SystemExit('Delivery incomplete: '+', '.join(failures))
+    return 'delivery cycle complete'
+
+
+if __name__ == '__main__':
+    try:
+        print(process(os.environ['MODE'], os.environ, datetime.now(JST)))
+    except Exception as exc:
+        raise SystemExit('Review stopped: '+type(exc).__name__) from None
