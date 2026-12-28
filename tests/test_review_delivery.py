@@ -66,3 +66,14 @@ class Dispatch(unittest.TestCase):
         self.assertEqual([v['id'] for v in a['items']],['1','2'])
         with self.assertRaises(RuntimeError):
             weekly(range(10),self.now,lambda _: [])
+
+    def test_retry_missing_only(self):
+        calls=[]
+        def fetch(c):
+            calls.append(c)
+            if c in (4,5,6) and calls.count(c)==1:
+                raise TimeoutError()
+            return [(self.now-timedelta(hours=1),str(c),'決算')]
+        result=weekly(range(10),self.now,fetch)
+        self.assertEqual(result['coverage'],10)
+        self.assertEqual(calls,list(range(10))+[4,5,6])

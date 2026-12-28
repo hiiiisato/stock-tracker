@@ -4,6 +4,8 @@ import json
 import os
 import re
 import uuid
+import time
+from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
 from urllib.request import Request, build_opener
 from review_line import api, JST, LINE, NoRedirect
@@ -19,7 +21,7 @@ def feed(channel):
         raise ValueError('channel')
     url = 'https://www.youtube.com/feeds/videos.xml?channel_id=' + channel
     request = Request(url, headers={'User-Agent':'StockReviewNotifier/1.0 (GitHub Actions)'})
-    with build_opener(NoRedirect).open(request, timeout=8) as response:
+    with build_opener(NoRedirect).open(request, timeout=5) as response:
         root = ET.fromstring(response.read(512000))
     if not root.tag.endswith('}feed'):
         raise ValueError('feed')
@@ -41,14 +43,29 @@ def weekly(channels, now, fetch=feed):
     day = week_end(now)
     end = datetime(day.year, day.month, day.day, 22, tzinfo=JST)
     items, good = {}, 0
-    for channel in channels:
-        try:
-            rows = sorted(fetch(channel), reverse=True)
-            good += 1
-        except Exception:
-            continue
-        for dt, video, title in [r for r in rows if end-timedelta(days=8) <= r[0] <= end][:2]:
-            items[video] = {'id':video,'title':title}
+    pending = list(channels)
+    for delay in (0, 3, 10):
+        if not pending:
+            break
+        if delay and fetch is feed:
+            time.sleep(delay)
+        failed = []
+        reasons = {}
+        for channel in pending:
+            try:
+                rows = sorted(fetch(channel), reverse=True)
+                available = [r for r in rows if end-timedelta(days=8) <= r[0] <= end]
+                for dt, video, title in available[:2]:
+                    items[video] = {'id':video,'title':title}
+                good += 1
+            except Exception as exc:
+                label = str(exc.code) if isinstance(exc, HTTPError) else type(exc).__name__
+                reasons[label] = reasons.get(label, 0) + 1
+                if not isinstance(exc, HTTPError) or exc.code in (500,502,503,504):
+                    failed.append(channel)
+        if reasons:
+            print('RSS unavailable',reasons)
+        pending = failed
     if not items or good < 8:
         print('RSS coverage',good,'videos',len(items))
         raise RuntimeError('coverage')
