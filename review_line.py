@@ -17,7 +17,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def api(url, key, body=None, retry=None):
-    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    headers = {"User-Agent": "StockReviewNotifier/1.0 (GitHub Actions)",
+               "Authorization": "Bearer " + key, "Content-Type": "application/json"}
     if retry:
         headers["X-Line-Retry-Key"] = retry
     request = Request(url, None if body is None else json.dumps(body).encode(), headers)
