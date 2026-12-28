@@ -6,17 +6,16 @@ on:
         type: choice
         options: [funds, daily, weekly, ai]
         required: true
-  schedule:
-    - cron: '7 21 4,5,14,15,24,25 * *'
-    - cron: '12 10,14 * * 1-5'
-    - cron: '25 13 * * 0'
-    - cron: '42 20 * * 0'
-    - cron: '37 11,14 * * 1-5'
-    - cron: '13 21 * * 1-5'
+      source:
+        type: string
+        default: manual
+      scheduled_for:
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: generation-${{ inputs.mode || github.event.schedule }}
+  group: generation-${{ inputs.mode }}
   cancel-in-progress: false
 jobs:
   generate:
@@ -24,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 38
     env:
-      MODE: ${{ inputs.mode || (startsWith(github.event.schedule, '7 ') && 'funds') || (startsWith(github.event.schedule, '12 ') && 'daily') || (endsWith(github.event.schedule, ' 0') && 'weekly') || 'ai' }}
+      MODE: ${{ inputs.mode }}
     steps:
       - uses: actions/checkout@v6
         with:

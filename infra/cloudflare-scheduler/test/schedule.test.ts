@@ -44,3 +44,19 @@ describe("JST schedule", () => {
     expect(scheduledForJst(time)).toBe("2026-11-06T16:05:00+09:00");
   });
 });
+
+describe("isolated review generation", () => {
+  it.each([
+    ["2026-12-28T10:55Z", "daily"], ["2026-12-28T12:15Z", "daily"],
+    ["2026-12-27T13:25Z", "weekly"], ["2026-12-27T20:50Z", "weekly"],
+    ["2026-12-28T14:15Z", "ai"], ["2027-01-01T17:10Z", "ai"],
+    ["2027-01-04T21:10Z", "funds"], ["2027-01-05T21:10Z", "funds"]
+  ])("dispatches %s to the new site only", (when, mode) => {
+    expect(matchingTasks(utc(when))).toEqual([expect.objectContaining({
+      workflow: "review_generation.yml", inputs: {mode}
+    })]);
+  });
+  it("does not interpret Sunday morning as Friday night", () => {
+    expect(matchingTasks(utc("2027-01-02T17:10Z"))).toEqual([]);
+  });
+});

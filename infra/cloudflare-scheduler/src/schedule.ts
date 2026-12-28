@@ -4,7 +4,7 @@ export type ScheduleTask = Readonly<{
   id: string;
   hour: number;
   minute: number;
-  workflow: "daily.yml" | "misc_batch.yml" | "price_alerts.yml";
+  workflow: "daily.yml" | "misc_batch.yml" | "price_alerts.yml" | "review_generation.yml";
   inputs: Readonly<Record<string, string>>;
   weekdays?: ReadonlySet<number>;
   monthDays?: ReadonlySet<number>;
@@ -92,6 +92,21 @@ export const TASKS: readonly ScheduleTask[] = [
     workflow: "misc_batch.yml",
     inputs: { job: "youtube" },
   },
+  // Independent review runs. Avoid sharing a dispatch minute with legacy tasks.
+  { id: "review-funds", hour: 6, minute: 10, monthDays: new Set([5, 6, 15, 16, 25, 26]),
+    workflow: "review_generation.yml", inputs: { mode: "funds" } },
+  { id: "review-daily", hour: 19, minute: 55, weekdays: WEEKDAYS,
+    workflow: "review_generation.yml", inputs: { mode: "daily" } },
+  { id: "review-daily-retry", hour: 21, minute: 15, weekdays: WEEKDAYS,
+    workflow: "review_generation.yml", inputs: { mode: "daily" } },
+  { id: "review-weekly", hour: 22, minute: 25, weekdays: new Set([0]),
+    workflow: "review_generation.yml", inputs: { mode: "weekly" } },
+  { id: "review-weekly-retry", hour: 5, minute: 50, weekdays: new Set([1]),
+    workflow: "review_generation.yml", inputs: { mode: "weekly" } },
+  { id: "review-ai", hour: 23, minute: 15, weekdays: WEEKDAYS,
+    workflow: "review_generation.yml", inputs: { mode: "ai" } },
+  { id: "review-ai-retry", hour: 2, minute: 10, weekdays: new Set([2,3,4,5,6]),
+    workflow: "review_generation.yml", inputs: { mode: "ai" } },
 ] as const;
 
 export function toJstParts(epochMs: number): JstParts {
