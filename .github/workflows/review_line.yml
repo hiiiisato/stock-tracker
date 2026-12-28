@@ -1,0 +1,36 @@
+name: 新サイト日次通知
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [check, test, daily]
+        default: check
+  workflow_run:
+    workflows: [日次市場データ更新, 価格リマインダー朝便]
+    branches: [master]
+    types: [completed]
+  schedule:
+    - cron: '17 14,16,6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: review-line
+  cancel-in-progress: false
+jobs:
+  notify:
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || vars.REVIEW_LINE_DAILY == 'enabled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - run: python3 review_line.py
+        env:
+          MODE: ${{ inputs.mode || 'daily' }}
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
+          REVIEW_STATUS_KEY: ${{ secrets.REVIEW_STATUS_KEY }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
