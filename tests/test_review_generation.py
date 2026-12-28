@@ -95,3 +95,32 @@ class GenerationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 model('prompt')
         post.assert_called_once()
+
+    def test_saved_only_report_and_upgrade(self):
+        stamp=datetime(2026,12,27,23,tzinfo=JST)
+        clip=dict(id='abcdefghijk',title='決算',published='2026-12-27T09:00:00Z',channel='高橋ダン',
+                  market='ok',themes=['A','A'],key_points=['point'])
+        saved=[]
+        def api(action,**kw):
+            if action=='report':
+                return saved[-1] if saved else None
+            if action=='videos':
+                return [[clip['channel'],[[clip['id'],clip['title'],clip['published']]]]]
+            if action=='archive':
+                return []
+            if action=='clips':
+                return [clip]
+            if action=='publish':
+                saved.append(kw['data'])
+        engine=Mock(left=2,side_effect=RuntimeError('model 429'))
+        with self.assertRaisesRegex(ValueError,'partial analysis'):
+            videos(stamp,'weekly',engine,api)
+        self.assertTrue(saved[0]['provisional'])
+        self.assertIn('point',saved[0]['report_md'])
+        self.assertNotIn('A（2本）',saved[0]['report_md'])
+        videos(stamp,'weekly',Model(0),api,cached_only=True)
+        engine.side_effect=None
+        engine.return_value=dict(summary='week',report_md='body',hot_stocks=[],hot_themes=[])
+        videos(stamp,'weekly',engine,api)
+        self.assertEqual(len(saved),2)
+        self.assertFalse(saved[1]['provisional'])

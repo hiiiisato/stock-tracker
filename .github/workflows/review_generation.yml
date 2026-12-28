@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [funds, daily, weekly, ai]
+        options: [funds, daily, weekly, weekly_cached, ai]
         required: true
       source:
         type: string
@@ -15,7 +15,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: generation-${{ inputs.mode }}
+  group: generation-${{ inputs.mode == 'weekly_cached' && 'weekly' || inputs.mode }}
   cancel-in-progress: false
 jobs:
   generate:
@@ -37,14 +37,14 @@ jobs:
           REVIEW_DELIVERY_KEY: ${{ secrets.REVIEW_DELIVERY_KEY }}
           REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
           REVIEW_FREE_KEY_DIGEST: ${{ secrets.REVIEW_FREE_KEY_DIGEST }}
-          GEMINI_API_KEY: ${{ env.MODE != 'funds' && secrets.GEMINI_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ env.MODE != 'funds' && env.MODE != 'weekly_cached' && secrets.GEMINI_API_KEY || '' }}
           JQUANTS_API_KEY: unused
           TIDB_HOST: localhost.invalid
           TIDB_USER: unused
           TIDB_PASSWORD: unused
           TZ: Asia/Tokyo
         run: |
-          if [ "$MODE" != funds ]; then
+          if [ "$MODE" != funds ] && [ "$MODE" != weekly_cached ]; then
             python - <<'PYTHON'
           import hashlib, hmac, os
           key = os.environ["GEMINI_API_KEY"]

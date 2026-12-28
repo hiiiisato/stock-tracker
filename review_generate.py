@@ -121,7 +121,22 @@ def decision(model, api=call):
     print('Simulation saved')
 
 
-def videos(now, kind, model, api=call):
+def provisional_report(digest):
+    from collections import Counter
+    themes=Counter()
+    lines=[]
+    for v in digest:
+        themes.update({t.strip()[:40] for t in (v.get('themes') or []) if isinstance(t,str) and t.strip()})
+        points=[x.strip()[:185] for x in v.get('key_points',[]) if isinstance(x,str) and x.strip()]
+        lines.extend(['## '+str(v['channel'])+'　'+str(v['title'])[:90],str(v['market'])[:180],*points[:2]])
+    repeated=[f'{t}（{n}本）' for t,n in sorted(themes.items(),key=lambda x:(-x[1],x[0])) if n>=2][:8]
+    if repeated:
+        lines[:0]=['## 複数の動画で言及されたテーマ','、'.join(repeated)]
+    return dict(summary=f'暫定集計　動画別AI分析 {len(digest)}本。横断AI分析は未完了です。',
+                report_md=chr(10).join(lines)[:12000],hot_themes=[],hot_stocks=[])
+
+
+def videos(now, kind, model, api=call, cached_only=False):
     import youtube_insights as yt
     daily=kind=='daily'
     day=now.date() if daily else week_end(now)
@@ -155,6 +170,8 @@ def videos(now, kind, model, api=call):
                 picked.append(vid)
                 take+=1
     ids=list(items)
+    if len(ids)>360:
+        raise ValueError("feed budget")
     cache={x['id']:x for i in range(0,len(ids),40) for x in api('clips',ids=ids[i:i+40])}
     if not daily:
         for x in api('archive',day=str(day)):
@@ -194,30 +211,51 @@ def videos(now, kind, model, api=call):
             print('No videos in daily window')
             return
         raise ValueError('empty')
-    if str(day)==prev.get('day') and len(digest)<=len(prev['videos']):
+    same=str(day)==prev.get('day')
+    if same and not {v['id'] for v in prev['videos']}.issubset({v['id'] for v in digest}):
+        raise ValueError('report regression')
+    equal=same and len(digest)==len(prev['videos'])
+    if equal and (not prev.get('provisional') or cached_only):
         if failures:
             raise ValueError('retry')
         return
-    if not model.left:
-        raise RuntimeError('model budget')
     prompt=(yt.DAILY_PROMPT if daily else yt.WEEKLY_PROMPT).replace('{n}',str(len(digest))).replace(
         '{videos}',json.dumps(digest,ensure_ascii=False))
-    out=model(prompt)
+    provisional=not model.left or cached_only
+    if not provisional:
+        try:
+            out=model(prompt)
+        except RuntimeError as exc:
+            if diagnosis(exc) not in ('model 429','model 500','model 502','model 503','model 504'):
+                raise
+            print('report unavailable',diagnosis(exc),flush=True)
+            provisional=True
+    if provisional:
+        if equal:
+            raise ValueError('retry')
+        out=provisional_report(digest)
+        if same and not prev.get('provisional'):
+            out['report_md']+='\n## 前回の横断分析（'+str(len(prev['videos']))+'本分）\n'+prev['report_md']
     if not all(isinstance(out.get(k),list) for k in ('hot_themes','hot_stocks')):
         raise ValueError('invalid report')
     if not all(isinstance(out.get(k),str) and out[k].strip() for k in ('summary','report_md')):
         raise ValueError('summary')
     data={k:out.get(k) for k in ('summary','report_md','hot_stocks','hot_themes','consensus','divergence')}
-    data.update(day=str(day),videos=[{k:v[k] for k in ('id','title','channel','published','market')} for v in digest],
+    if missing or channels-refreshed:
+        data['summary']=f'一部集計　未分析{missing}本・未再確認{len(channels-refreshed)}チャンネル。'+data['summary']
+    data.update(day=str(day),provisional=provisional,videos=[{k:v[k] for k in ('id','title','channel','published','market')} for v in digest],
                 missingChannels=len(channels-refreshed),unavailable=missing,requested=len(set(picked)))
     api('publish',k=kind,data=data,previous=prev.get('day'))
-    if failures:
+    print('report saved',kind,'provisional',provisional,flush=True)
+    if not cached_only and (failures or missing or provisional):
         raise ValueError('partial analysis')
 
 
 def main():
     now=datetime.now(JST)
     mode=os.environ['MODE']
+    if mode=='weekly_cached':
+        return videos(now,'weekly',Model(0),cached_only=True)
     if mode!='funds' and os.environ.get('REVIEW_FREE_CONFIRMED')!='yes':
         raise RuntimeError('free tier unconfirmed')
     if mode=='funds':
