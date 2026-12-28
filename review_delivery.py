@@ -37,13 +37,15 @@ def feed(channel):
     return rows
 
 
-def weekly(channels, now, fetch=feed):
+def weekly(channels, now, fetch=feed, buffer=None):
     if len(set(channels)) != 10:
         raise ValueError('channels')
     day = week_end(now)
     end = datetime(day.year, day.month, day.day, 22, tzinfo=JST)
-    items, good = {}, 0
-    pending = list(channels)
+    saved = buffer('cache', day=str(day)) if buffer else {}
+    saved = {k:v for k,v in saved.items() if k in channels}
+    initial = len(saved)
+    pending = [c for c in channels if c not in saved]
     for delay in (0, 3, 10):
         if not pending:
             break
@@ -55,9 +57,7 @@ def weekly(channels, now, fetch=feed):
             try:
                 rows = sorted(fetch(channel), reverse=True)
                 available = [r for r in rows if end-timedelta(days=8) <= r[0] <= end]
-                for dt, video, title in available[:2]:
-                    items[video] = {'id':video,'title':title}
-                good += 1
+                saved[channel] = [{'id':vid,'title':title} for _,vid,title in available[:2]]
             except Exception as exc:
                 label = str(exc.code) if isinstance(exc, HTTPError) else type(exc).__name__
                 reasons[label] = reasons.get(label, 0) + 1
@@ -66,6 +66,10 @@ def weekly(channels, now, fetch=feed):
         if reasons:
             print('RSS unavailable',reasons)
         pending = failed
+    good = len(saved)
+    if buffer and good>initial:
+        buffer('store',day=str(day),channels=saved)
+    items = {v['id']:v for ch in channels for v in saved.get(ch,[])}
     if not items or good < 8:
         print('RSS coverage',good,'videos',len(items))
         raise RuntimeError('coverage')
@@ -84,13 +88,19 @@ def process(mode, env, now, call=api, collect=weekly):
     def send(kind, action, **fields):
         return call(base+'/internal/line-delivery',key,dict(kind=kind,action=action,**fields))
 
+    def gather():
+        channels = json.loads(env['REVIEW_CHANNELS'])
+        if collect is weekly:
+            return collect(channels,now,buffer=lambda action,**f: send('weekly',action,**f))
+        return collect(channels,now)
+
     kinds = ('daily','prices','weekly')
     if mode == 'inspect':
         for kind in kinds:
             send(kind,'inspect')
         return 'ledger ready'
     if mode == 'feeds':
-        data = collect(json.loads(env['REVIEW_CHANNELS']), now)
+        data = gather()
         print('RSS coverage',data['coverage'],'videos',len(data['items']))
         return 'feeds ready'
     if mode not in ('daily','automatic'):
@@ -105,7 +115,7 @@ def process(mode, env, now, call=api, collect=weekly):
                 status = send(kind,'inspect')
                 if (str(week)>='2026-12-28' and local-end < timedelta(hours=18)
                         and not status['pending'] and (status['last'] or 0)<end.timestamp()*1000):
-                    send(kind,'publish',**collect(json.loads(env['REVIEW_CHANNELS']),now))
+                    send(kind,'publish',**gather())
             quota = call(LINE+'quota',channel)
             used = call(LINE+'quota/consumption',channel)['totalUsage']
             cap = quota.get('value')

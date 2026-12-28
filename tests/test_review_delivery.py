@@ -77,3 +77,23 @@ class Dispatch(unittest.TestCase):
         result=weekly(range(10),self.now,fetch)
         self.assertEqual(result['coverage'],10)
         self.assertEqual(calls,list(range(10))+[4,5,6])
+
+    def test_persist_partial_and_retry_only_failures(self):
+        cache={}
+        def buffer(action,**x):
+            if action=='cache':
+                return cache
+            cache.update(x['channels'])
+        def read(c):
+            if c>=6:
+                raise TimeoutError()
+            return [(self.now-timedelta(hours=2),str(c),'日経平均')]
+        with self.assertRaises(RuntimeError):
+            weekly(range(10),self.now,read,buffer)
+        self.assertEqual(len(cache),6)
+        def recover(c):
+            self.assertGreaterEqual(c,6)
+            return [(self.now-timedelta(hours=2),str(c),'決算')]
+        result=weekly(range(10),self.now,recover,buffer)
+        self.assertEqual(result['coverage'],10)
+        self.assertEqual(len(result['items']),10)
