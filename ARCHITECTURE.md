@@ -28,11 +28,16 @@ J-Quants 無料枠・EDINET）のみで構成。
 
 月報は公式PDFを10枠・日付・比率・既存月との一致で検査。模擬運用は前回確定日の次の営業日の公開版を使い、前日注文の約定、評価、次回判断の順。決算等は直前20日各24件上限、価格履歴は候補等210銘柄以内。全旧シグナルの移植は未完了。動画は公式フィードと保存済み日次分析を合わせ、動画IDごとに再利用。生成失敗・データ欠落時は確定状態を維持。同日週報・日報の再公開は既存動画すべてを含む増補のみ。旧版の通知・売買・データベースに書き戻さない。
 
+### 旧サイトのLINE送信停止
+
+旧版は GitHub Actions のリポジトリ変数 `LEGACY_LINE_DELIVERY` が `enabled` の場合のみ送信可能。停止中は日次・価格朝便・週報と週報救済にLINEの鍵・宛先を渡さず、Python側も送信を抑止する。集計・サイト公開を継続し、通知済みの印を付けない。新版は `REVIEW_LINE_DAILY` で独立管理する。
+再開前に未送信の価格イベント等を確認すること。過去コミットの再実行は当時の処理に戻るため、救済は最新masterから起動する。
+
 ### 新サイト専用通知
 
 - review_line.yml は Cloudflare 起動の日次処理・朝便の終了と独立の GitHub 定期実行（日本時間 07:30、15:17、23:17、01:17、日曜22:10、月曜05:30）で起動。REVIEW_LINE_DAILY が enabled の場合に自動送信。check、feeds、inspect は送信しない。
 - review_delivery.py は旧DBへ接続せず新サイトの送信待ちを取得。日次は12/28以降の公開版で最終ページと指標を照合し、当日21時以降、前回財務なら翌日以降。価格は翌暦日07:30以降、公開済みの直近16版と編集履歴100件・有効30銘柄以内で判定。週報は10チャンネルの公開RSSから最大各2本の見出し集計。旧Gemini版とは別。8チャンネル未満や対象0本では停止。同一週の取得済みRSSを台帳に保持し、次回は失敗分だけ再取得する。
-- LINE残枠不明・残10通以下で停止。LINE鍵と宛先はGitHubのみ。再試行キーは固定。暗号化した保留と受付履歴を新サイト側へ保存。受付不明のまま23時間45分または12回に達した場合は自動再送を止め、受付確認する。旧版通知は継続。
+- LINE残枠不明・残10通以下で停止。LINE鍵と宛先はGitHubのみ。再試行キーは固定。暗号化した保留と受付履歴を新サイト側へ保存。受付不明のまま23時間45分または12回に達した場合は自動再送を止め、受付確認する。旧版通知とは独立。
 
 
 読取量の制御　price_stats の52週（380暦日）と年初来の高安は、
@@ -169,14 +174,14 @@ J-Quants公式価格の対象外であるTOKYO PRO MARKETを通常のJ-Quants照
 | daily.yml | 平日16:05 メイン（Cloudflare一次便） | `python daily_run.py --scheduled-for ...` | 日次バッチ本体（価格→指標→ランキング→開示→AI調査→レポート保存） |
 | daily.yml | 平日18:00 同日リトライ（Cloudflare） | 同上 | 16:05便が未完了の時だけ再実行。daily_run側の重複ガードで完了済みならスキップ |
 | daily.yml | 平日19:00 YouTube日次 | `python youtube_insights.py --daily` | YouTube日次巡回後、レポートを再生成（確定状態は変更しない） |
-| daily.yml | 平日20:30 イブニング便 | `python daily_run.py --evening` | 夜間開示回収→権利台帳再解決→財務・配当更新→日次レポート確定版→LINE通知→AIファンド意思決定 |
-| price_alerts.yml | 毎日7:30 | `python price_alerts.py --migrate --send` | 前営業日の終値で到達した価格リマインダーをLINEへまとめて通知（金曜分は土曜朝） |
+| daily.yml | 平日20:30 イブニング便 | `python daily_run.py --evening` | 夜間開示回収→権利台帳再解決→財務・配当更新→日次レポート確定版→旧LINE有効時のみ通知→AIファンド意思決定 |
+| price_alerts.yml | 毎日7:30 | `python price_alerts.py --migrate --send` | 旧LINE有効時のみ前営業日の終値で到達した価格リマインダーを通知（金曜分は土曜朝） |
 | misc_batch.yml | ~~毎日23:45~~ **一時停止中** | `python edinet_texts.py --all` | EDINET本文ドリップ（`if:false`。財務キャッチアップ中は枠譲渡） |
 | misc_batch.yml | ~~毎日23:45~~ **一時停止中** | `python edinet_segments.py --all` | 事業セグメント時系列（`if:false`。同上） |
 | misc_batch.yml | 毎日**00:30 JST** | `price_pipeline --sync-actions --audit --defer-derived` → `financials_edinet.py` → 正規化モジュール → `price_pipeline --refresh-pending` | 権利・価格を先に確定し、EDINET更新後にEPS/BPS→予想→DPS→valuationを同じdigestで再生成。未処理の価格系列がある場合だけ他の指標を更新 |
 | misc_batch.yml | 5/15/25日 6:00 | `python fund_watch.py` | ファンド月次レポート取込 |
-| misc_batch.yml | 日曜 22:00 | `python youtube_insights.py` | YouTube株動画の週次巡回（Gemini動画理解→構造化→週次サマリー→/youtube→LINE） |
-| misc_batch.yml | 月曜 5:30 | `python youtube_insights.py --weekly-recovery` | 週報の生成/LINE送信漏れを自動救済。`notified_at` により二重通知なし |
+| misc_batch.yml | 日曜 22:00 | `python youtube_insights.py` | YouTube株動画の週次巡回（Gemini動画理解→構造化→週次サマリー→/youtube→旧LINE有効時のみ通知） |
+| misc_batch.yml | 月曜 5:30 | `python youtube_insights.py --weekly-recovery` | 週報の生成/旧LINE有効時の送信漏れを自動救済。`notified_at` により二重通知なし |
 | retry_failed_batch.yml | （失敗・キャンセル時に自動発火） | `gh run rerun` | **ランナー割当失敗やタイムアウト時の救済**。`run_attempt==1` の時だけ再実行するので無限リトライにならない |
 
 **GitHub Actions cron は使用しない**: 発火が数十分〜数時間遅延した実績（7時間超）があるため、
@@ -441,7 +446,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
   自己完結HTML（外部JS/CSSなし）なのでメール・LINE転送にも流用可能。
   `notify_report_ready(date)` = 確定版のLINE通知（リンクのみの最小通知。全文URLは `REPORT_BASE_URL` 環境変数、
   既定は `DEFAULT_REPORT_BASE_URL`）。`daily_reports.notified_at/notify_attempts/notify_error` で送信状態を保持し、
-  同じ日を再実行しても二重送信しない。未設定・送信失敗は非ゼロ終了となりActionsの失敗時再試行対象になる。
+  同じ日を再実行しても二重送信しない。旧LINE有効時の鍵未設定・送信失敗は非ゼロ終了となりActionsの失敗時再試行対象になる。
   `completed_at` は速報版と確定版を区別する対象営業日単位の完了状態で、日時ログを完了判定には使わない。
   手動テスト: `python daily_report.py --save --notify` / 保存済み最新が未通知なら送信 `python daily_report.py --notify`
 - `money_flow.py` — 資金フロー週次集計 → `money_flow_weekly`。テーマ(統一テーママスタ tier>=2)/業種/時価総額帯/スタイル別に
@@ -558,7 +563,7 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
 | 会社情報 | `stocks.business_description`（カラム） | edinet_business.py / edinet_texts.py（詳細=有報「事業の内容」） |
 | ファンド | `fund_master` `fund_reports` | fund_watch.py。初回バッチで `checked_pdf_sha256` をNULL許容で追加し、基準日を照合したPDFの再解析を省略 |
 | YouTube | `youtube_channels` `youtube_videos` `youtube_weekly` `youtube_daily` | youtube_insights.py（週次AI巡回・動画分析・横断サマリー。日次は大引け解説を集約し日次レポートへ差し込む） |
-| レポート | `daily_reports` | daily_report.py（日次HTMLとLINE送信状態。通知はreport_date単位で冪等） |
+| レポート | `daily_reports` | daily_report.py（日次HTMLとLINE送信状態。送信停止中は通知済みにしない。通知はreport_date単位で冪等） |
 | コンセンサス | `analyst_consensus` | analyst_consensus.py（みんかぶ・目標株価/レーティング/会社予想vsコンセンサス） |
 | アプリ | `watchlist` `stock_memos` `stock_memo_sources` `watchlist_lists` `watchlist_list_items` | 保存銘柄・共通メモ・メモごとの見出し/参照URL・複数リスト分類（app.py / watchlist_service.py / watchlist_workspace.py） |
 | 通知 | `price_alerts` `price_alert_events` `price_alert_notification_batches` | 終値リマインダー設定・到達履歴・LINE送信の冪等管理（price_alerts.py） |

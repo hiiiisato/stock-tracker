@@ -43,9 +43,10 @@ jobs:
       EDINETDB_API_KEY: ${{ secrets.EDINETDB_API_KEY }}
       # fund_watch.py のPDF構造化抽出・youtube_insights.py の動画理解に必要
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      # youtube_insights.py の週報LINE通知に必要
-      LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-      LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+      # 旧版は明示的な再開時だけ送信資格を渡す。集計は停止しない。
+      LEGACY_LINE_DELIVERY: ${{ vars.LEGACY_LINE_DELIVERY }}
+      LINE_CHANNEL_ACCESS_TOKEN: ${{ vars.LEGACY_LINE_DELIVERY == 'enabled' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
+      LINE_USER_ID: ${{ vars.LEGACY_LINE_DELIVERY == 'enabled' && secrets.LINE_USER_ID || '' }}
 
     steps:
       - name: Checkout

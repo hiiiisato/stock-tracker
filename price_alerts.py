@@ -96,6 +96,10 @@ def build_message(rows: list[tuple], base_url: str) -> str:
 
 def send_due_alerts(*, now: datetime | None = None, force: bool = False, dry_run: bool = False) -> bool:
     """翌暦日7:30以降の未送信イベントを1通にまとめる。"""
+    from line_notify import paused
+    if paused() and not dry_run:
+        print("旧版LINEは停止中。価格通知バッチは作成しません")
+        return True
     ensure_schema()
     current = (now or jst_now()).astimezone(JST)
     if not force and current.time() < SEND_TIME:

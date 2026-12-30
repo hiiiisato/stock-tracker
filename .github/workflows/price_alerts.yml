@@ -31,8 +31,10 @@ jobs:
       TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
       TIDB_DATABASE: ${{ secrets.TIDB_DATABASE }}
       JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
-      LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-      LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+      # 旧版は明示的な再開時だけ送信資格を渡す。集計は停止しない。
+      LEGACY_LINE_DELIVERY: ${{ vars.LEGACY_LINE_DELIVERY }}
+      LINE_CHANNEL_ACCESS_TOKEN: ${{ vars.LEGACY_LINE_DELIVERY == 'enabled' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
+      LINE_USER_ID: ${{ vars.LEGACY_LINE_DELIVERY == 'enabled' && secrets.LINE_USER_ID || '' }}
       REPORT_BASE_URL: ${{ secrets.REPORT_BASE_URL }}
     steps:
       - uses: actions/checkout@v4

@@ -673,7 +673,9 @@ def aggregate_daily(cur, client, day: date) -> bool:
 def notify_weekly(cur, week_end: date) -> bool:
     """週次サマリーをLINEに通知（日次レポートと同じトランスポート・要点＋リンク）。
     送信成功時刻をDBへ保存し、救済ジョブの二重送信を防ぐ。"""
-    from line_notify import is_configured, push_text
+    from line_notify import is_configured, paused, push_text
+    if paused():
+        return False
     if not is_configured():
         print("  [YouTube週報LINE] LINE未設定のためスキップ")
         return False
@@ -786,8 +788,9 @@ def run_weekly(max_analyze: int = MAX_ANALYZE, verbose: bool = True) -> dict:
     # 非ゼロ終了にし、GitHub Actionsの緑成功への誤検知を防ぐ。
     week_end = _latest_sunday(jst_today())
     report_generated = aggregate_weekly(cur, client, week_end)
+    from line_notify import paused
     notified = False
-    if report_generated:
+    if report_generated and not paused():
         conn.commit()
         try:
             notified = notify_weekly(cur, week_end)
@@ -795,6 +798,7 @@ def run_weekly(max_analyze: int = MAX_ANALYZE, verbose: bool = True) -> dict:
             print(f"  [YouTube週報LINE] 送信失敗: {str(e)[:60]}")
     stats["report_generated"] = report_generated
     stats["notified"] = notified
+    stats["line_paused"] = paused()
     conn.commit()
     cur.close()
     conn.close()
@@ -840,6 +844,10 @@ def recover_weekly(week_end: date | None = None, verbose: bool = True) -> bool:
                 conn.commit()
                 if verbose:
                     print(f"  youtube_weekly {week_end} を救済生成しました")
+        from line_notify import paused
+        if paused():
+            print("旧版LINEは停止中。週報の生成状態のみ確認")
+            return report_generated
         notified = notify_weekly(cur, week_end) if report_generated else False
         conn.commit()
         if verbose:
@@ -971,5 +979,5 @@ if __name__ == "__main__":
         run_daily(max_analyze=limit or DAILY_MAX_ANALYZE)
     else:
         result = run_weekly(max_analyze=limit or MAX_ANALYZE)
-        if not result.get("report_generated") or not result.get("notified"):
+        if not result.get("report_generated") or not (result.get("line_paused") or result.get("notified")):
             sys.exit(1)

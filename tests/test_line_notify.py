@@ -16,6 +16,7 @@ class _Response:
         return False
 
 
+@patch.dict("os.environ", LEGACY_LINE_DELIVERY="enabled")
 class LineNotifyRetryTest(unittest.TestCase):
     def test_transient_network_error_is_retried(self):
         env = {

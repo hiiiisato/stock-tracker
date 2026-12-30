@@ -959,7 +959,10 @@ def notify_report_ready(report_date: date) -> bool:
     イブニング便（確定版）でのみ呼ぶ想定。同じレポート日を複数回呼んでも、
     `notified_at` があれば再送しない。失敗回数・理由はDBへ残す。
     """
-    from line_notify import is_configured, push_text
+    from line_notify import is_configured, paused, push_text
+    if paused():
+        print("旧版LINEは停止中。日次の送信記録は更新しません")
+        return True
     ensure_table()
     conn = get_conn()
     cur = conn.cursor()

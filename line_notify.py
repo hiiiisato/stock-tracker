@@ -32,9 +32,14 @@ LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 MAX_TEXT_LEN = 5000   # LINE テキストメッセージの上限
 
 
+def paused() -> bool:
+    """Only an explicit opt-in can re-enable the legacy sender, including CLI."""
+    return os.environ.get("LEGACY_LINE_DELIVERY") != "enabled"
+
+
 def is_configured() -> bool:
     """LINE 送信に必要な環境変数が両方そろっているか。"""
-    return bool(os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    return not paused() and bool(os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
                 and os.environ.get("LINE_USER_ID", "").strip())
 
 
@@ -43,6 +48,9 @@ def push_text(text: str, *, label: str = "LINE", retry_key: str | None = None) -
 
     label は複数の通知種別（スイング/日次レポート等）をログで区別するためのタグ。
     """
+    if paused():
+        print("旧版LINEは停止中")
+        return False
     token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
     user_id = os.environ.get("LINE_USER_ID", "").strip()
     if not token or not user_id:

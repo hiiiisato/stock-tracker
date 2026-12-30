@@ -238,7 +238,10 @@ def run_evening(target_date_override: date | None = None) -> bool:
         _log("daily_report", "done", 1)
         # 確定版が保存できたらLINE通知。失敗は最後に終了コードへ反映し、
         # 後続処理を止めずにGitHub Actionsの再試行対象とする。
-        if saved and report_ready:
+        from line_notify import paused
+        if saved and report_ready and paused():
+            _log("daily_report_notify", "skipped", 0)
+        elif saved and report_ready:
             try:
                 notification_ok = notify_report_ready(saved)
                 _log("daily_report_notify", "done" if notification_ok else "failed",

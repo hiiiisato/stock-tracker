@@ -37,6 +37,7 @@ class _Connection:
         self.closed = True
 
 
+@patch.dict("os.environ", LEGACY_LINE_DELIVERY="enabled")
 class DailyReportNotificationTest(unittest.TestCase):
     report_date = date(2026, 9, 4)
 

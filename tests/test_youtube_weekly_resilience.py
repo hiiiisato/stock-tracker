@@ -161,6 +161,7 @@ class WeeklyReportResilienceTest(unittest.TestCase):
         self.assertEqual(yt._latest_sunday(date(2026, 8, 3)), date(2026, 8, 2))
         self.assertEqual(yt._latest_sunday(date(2026, 8, 2)), date(2026, 8, 2))
 
+    @patch.dict("os.environ", LEGACY_LINE_DELIVERY="enabled")
     def test_weekly_run_uses_one_jst_sunday_key_for_save_and_notify(self):
         class Cursor:
             def close(self):
