@@ -1,4 +1,5 @@
-import { matchingTasks, scheduledForJst, type ScheduleTask } from "./schedule";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { dailyDelivery, matchingTasks, scheduledForJst, type ScheduleTask } from "./schedule";
 
 async function dispatchWorkflow(
   task: ScheduleTask,
@@ -65,3 +66,10 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env>;
+
+// Internal RPC only. The caller cannot choose the workflow, ref, recipient or message.
+export class ReportPublished extends WorkerEntrypoint<Env> {
+  async daily(): Promise<void> {
+    await dispatchWorkflow(dailyDelivery, Date.now(), this.env);
+  }
+}

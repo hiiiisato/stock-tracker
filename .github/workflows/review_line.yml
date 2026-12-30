@@ -4,17 +4,14 @@ on:
     inputs:
       mode:
         type: choice
-        options: [check, inspect, feeds, daily, automatic]
+        options: [check, inspect, feeds, daily, prices, weekly, recovery, automatic]
         default: check
-  workflow_run:
-    workflows: [日次市場データ更新, 価格リマインダー朝便]
-    branches: [master]
-    types: [completed]
-  schedule:
-    - cron: '17 6,14,16 * * *'
-    - cron: '30 22 * * *'
-    - cron: '10 13 * * 0'
-    - cron: '30 20 * * 0'
+      source:
+        type: string
+        default: manual
+      scheduled_for:
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -22,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   notify:
-    if: github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || vars.REVIEW_LINE_DAILY == 'enabled')
+    if: github.ref == 'refs/heads/master' && (vars.REVIEW_LINE_DAILY == 'enabled' || contains(fromJSON('["check","inspect","feeds"]'), inputs.mode))
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -37,7 +34,7 @@ jobs:
             python3 review_delivery.py
           fi
         env:
-          MODE: ${{ inputs.mode || 'automatic' }}
+          MODE: ${{ inputs.mode || 'check' }}
           REVIEW_DELIVERY_KEY: ${{ secrets.REVIEW_DELIVERY_KEY }}
           REVIEW_CHANNELS: ${{ secrets.REVIEW_CHANNELS }}
           REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}

@@ -97,3 +97,13 @@ class Dispatch(unittest.TestCase):
         result=weekly(range(10),self.now,recover,buffer)
         self.assertEqual(result['coverage'],10)
         self.assertEqual(len(result['items']),10)
+
+    def test_paired_dispatch_does_not_send_other_kinds(self):
+        for kind in ('daily', 'prices', 'weekly'):
+            self.calls.clear()
+            process(kind,self.env,self.now,self.call,lambda *_:{'items':[]})
+            self.assertEqual([pair for pair in self.calls if pair[1]=='ack'],[(kind,'ack')])
+
+    def test_fallback_does_not_start_a_week_or_evaluate_prices(self):
+        process('recovery',self.env,self.now,self.call,lambda *_:self.fail('feed'))
+        self.assertEqual([pair for pair in self.calls if pair[1]=='next'],[('daily','next')])

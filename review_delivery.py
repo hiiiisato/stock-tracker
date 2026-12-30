@@ -103,13 +103,18 @@ def process(mode, env, now, call=api, collect=weekly):
         data = gather()
         print('RSS coverage',data['coverage'],'videos',len(data['items']))
         return 'feeds ready'
-    if mode not in ('daily','automatic'):
+    if mode not in (*kinds, 'automatic', 'recovery'):
         raise ValueError('mode')
     failures = []
+    outcomes = []
     local = now.astimezone(JST)
-    for kind in (kinds if mode == 'automatic' else ('daily',)):
+    for kind in (kinds if mode in ('automatic', 'recovery') else (mode,)):
         try:
-            if kind == 'weekly':
+            # Outside the primary trigger only retry already queued prices/weekly.
+            # Daily can also be published after a failed publication callback.
+            if mode == 'recovery' and kind != 'daily' and not send(kind,'inspect')['pending']:
+                continue
+            if kind == 'weekly' and mode != 'recovery':
                 week = week_end(now)
                 end = datetime(week.year,week.month,week.day,22,tzinfo=JST)
                 status = send(kind,'inspect')
@@ -124,6 +129,7 @@ def process(mode, env, now, call=api, collect=weekly):
                 raise RuntimeError('quota')
             item = send(kind,'next')
             if item.get('empty'):
+                outcomes.append(kind+'=no-due-item')
                 continue
             token = item['id']
             msg = item['text']
@@ -144,8 +150,11 @@ def process(mode, env, now, call=api, collect=weekly):
                 send(kind,'fail',id=token)
                 raise
             send(kind,'ack',id=token)
+            outcomes.append(kind+'=accepted')
         except (Exception,SystemExit) as exc:
             failures.append(kind+' '+type(exc).__name__)
+    if outcomes:
+        print(' '.join(outcomes))
     if failures:
         raise SystemExit('Delivery incomplete: '+', '.join(failures))
     return 'delivery cycle complete'

@@ -4,7 +4,7 @@ export type ScheduleTask = Readonly<{
   id: string;
   hour: number;
   minute: number;
-  workflow: "daily.yml" | "misc_batch.yml" | "price_alerts.yml" | "review_generation.yml";
+  workflow: "daily.yml" | "misc_batch.yml" | "price_alerts.yml" | "review_generation.yml" | "review_line.yml";
   inputs: Readonly<Record<string, string>>;
   weekdays?: ReadonlySet<number>;
   monthDays?: ReadonlySet<number>;
@@ -21,7 +21,7 @@ export type JstParts = Readonly<{
 
 const WEEKDAYS = new Set([1, 2, 3, 4, 5]);
 
-export const TASKS: readonly ScheduleTask[] = [
+const BASE_TASKS: readonly ScheduleTask[] = [
   {
     id: "edinet-and-profiles",
     hour: 0,
@@ -92,22 +92,35 @@ export const TASKS: readonly ScheduleTask[] = [
     workflow: "misc_batch.yml",
     inputs: { job: "youtube" },
   },
-  // Independent review runs. Avoid sharing a dispatch minute with legacy tasks.
+  // Independent jobs without a matching LINE publication slot.
   { id: "review-funds", hour: 6, minute: 10, monthDays: new Set([5, 6, 15, 16, 25, 26]),
     workflow: "review_generation.yml", inputs: { mode: "funds" } },
-  { id: "review-daily", hour: 19, minute: 55, weekdays: WEEKDAYS,
-    workflow: "review_generation.yml", inputs: { mode: "daily" } },
   { id: "review-daily-retry", hour: 21, minute: 15, weekdays: WEEKDAYS,
     workflow: "review_generation.yml", inputs: { mode: "daily" } },
-  { id: "review-weekly", hour: 22, minute: 25, weekdays: new Set([0]),
-    workflow: "review_generation.yml", inputs: { mode: "weekly" } },
-  { id: "review-weekly-retry", hour: 5, minute: 50, weekdays: new Set([1]),
-    workflow: "review_generation.yml", inputs: { mode: "weekly" } },
   { id: "review-ai", hour: 23, minute: 15, weekdays: WEEKDAYS,
     workflow: "review_generation.yml", inputs: { mode: "ai" } },
   { id: "review-ai-retry", hour: 2, minute: 10, weekdays: new Set([2,3,4,5,6]),
     workflow: "review_generation.yml", inputs: { mode: "ai" } },
 ] as const;
+
+// Share the logical slot only. Dispatches and data sources stay independent.
+function pairedTask(id: string, source: string, workflow: ScheduleTask["workflow"], mode: string): ScheduleTask {
+  const slot = BASE_TASKS.find(task => task.id === source);
+  if (!slot) throw new Error("Unknown slot: " + source);
+  return { ...slot, id, workflow, inputs: { mode } };
+}
+
+export const dailyDelivery = pairedTask("review-line-daily", "daily-evening-final", "review_line.yml", "daily");
+
+export const TASKS: readonly ScheduleTask[] = [
+  ...BASE_TASKS,
+  dailyDelivery,
+  pairedTask("review-line-recovery", "edinet-and-profiles", "review_line.yml", "recovery"),
+  pairedTask("review-line-prices", "price-alerts", "review_line.yml", "prices"),
+  pairedTask("review-daily", "youtube-daily", "review_generation.yml", "daily"),
+  pairedTask("review-weekly", "youtube-weekly", "review_generation.yml", "weekly"),
+  pairedTask("review-weekly-retry", "youtube-weekly-recovery", "review_generation.yml", "weekly"),
+];
 
 export function toJstParts(epochMs: number): JstParts {
   const shifted = new Date(epochMs + JST_OFFSET_MS);

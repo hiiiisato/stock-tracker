@@ -54,3 +54,27 @@ jobs:
             export REVIEW_FREE_CONFIRMED=yes
           fi
           python review_generate.py
+
+  notify-weekly:
+    needs: generate
+    if: >-
+      always() && !cancelled() && needs.generate.result != 'skipped' &&
+      github.ref == 'refs/heads/master' && inputs.mode == 'weekly' &&
+      inputs.source == 'cloudflare' && vars.REVIEW_LINE_DAILY == 'enabled'
+    concurrency:
+      group: review-line
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 review_delivery.py
+        env:
+          MODE: weekly
+          REVIEW_DELIVERY_KEY: ${{ secrets.REVIEW_DELIVERY_KEY }}
+          REVIEW_CHANNELS: ${{ secrets.REVIEW_CHANNELS }}
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}

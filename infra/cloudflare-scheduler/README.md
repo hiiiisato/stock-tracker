@@ -26,3 +26,9 @@ GitHub Actionsの定期発火遅延を避けるため、Cloudflare Cron Trigger�
 - GitHub Actionsは`workflow_dispatch`の実行基盤であり、失敗・キャンセル時だけ1回自動再実行する。
 - みんかぶ・IFISコンセンサスは両サイトがサーバー取得を拒否しているため定期発火を停止中。
   既存データは保持し、対応APIまたは許可された取得経路を確保するまで手動診断だけに限定する。
+
+## LINE配信先の切り替え
+
+- 旧環境の時刻定義を参照して別ジョブを起動する。旧環境の処理結果や終了時刻には依存しない。週報は新環境の生成後に送信判定する。
+- 旧版のスイッチは `LEGACY_LINE_DELIVERY`、新版は `REVIEW_LINE_DAILY`。値が `enabled` の系統だけが送信する。旧版の再開前は蓄積した未通知イベントも確認する。旧コミットの再実行は避ける。
+- 終値Workerのサービスバインディング `REPORT_PUBLISHED` はこのWorkerの `ReportPublished` を指す。公開成功時に固定の通知判定だけを起動できる。外部HTTP受付は設けない。初回はGitHubとこのWorkerを先に反映し、戻す場合は呼び出し元を先に戻す。

@@ -47,8 +47,7 @@ describe("JST schedule", () => {
 
 describe("isolated review generation", () => {
   it.each([
-    ["2026-12-28T10:55Z", "daily"], ["2026-12-28T12:15Z", "daily"],
-    ["2026-12-27T13:25Z", "weekly"], ["2026-12-27T20:50Z", "weekly"],
+    ["2026-12-28T12:15Z", "daily"],
     ["2026-12-28T14:15Z", "ai"], ["2027-01-01T17:10Z", "ai"],
     ["2027-01-04T21:10Z", "funds"], ["2027-01-05T21:10Z", "funds"]
   ])("dispatches %s to the new site only", (when, mode) => {
@@ -59,4 +58,23 @@ describe("isolated review generation", () => {
   it("does not interpret Sunday morning as Friday night", () => {
     expect(matchingTasks(utc("2027-01-02T17:10Z"))).toEqual([]);
   });
+});
+
+describe("shared LINE slots", () => {
+  it.each([
+    ["2026-12-30T15:30Z", "edinet-and-profiles", "review_line.yml", "recovery"],
+    ["2026-12-30T11:30Z", "daily-evening-final", "review_line.yml", "daily"],
+    ["2026-12-30T22:30Z", "price-alerts", "review_line.yml", "prices"],
+    ["2027-01-02T22:30Z", "price-alerts", "review_line.yml", "prices"],
+    ["2027-01-03T13:00Z", "youtube-weekly", "review_generation.yml", "weekly"],
+    ["2027-01-03T20:30Z", "youtube-weekly-recovery", "review_generation.yml", "weekly"],
+    ["2026-12-30T10:00Z", "youtube-daily", "review_generation.yml", "daily"],
+  ])("pairs %s without waiting for the legacy workflow", (stamp, id, workflow, mode) => {
+    expect(matchingTasks(utc(stamp))).toEqual([
+      expect.objectContaining({ id }), expect.objectContaining({workflow, inputs: {mode}})
+    ]);
+  });
+  it.each(["2027-01-03T11:30Z", "2027-01-03T13:25Z", "2027-01-03T20:50Z", "2026-12-30T10:55Z"])(
+    "does not leave stale triggers at %s", stamp => expect(matchingTasks(utc(stamp))).toEqual([])
+  );
 });
