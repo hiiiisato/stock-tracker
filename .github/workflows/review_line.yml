@@ -21,7 +21,7 @@ jobs:
   notify:
     if: github.ref == 'refs/heads/master' && (vars.REVIEW_LINE_DAILY == 'enabled' || contains(fromJSON('["check","inspect","feeds"]'), inputs.mode))
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v6
         with:

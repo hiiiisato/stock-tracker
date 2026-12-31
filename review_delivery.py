@@ -5,6 +5,8 @@ import os
 import re
 import uuid
 import time
+from http.client import HTTPSConnection, HTTPException
+from urllib.parse import urlsplit
 from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
 from urllib.request import Request, build_opener
@@ -76,6 +78,37 @@ def weekly(channels, now, fetch=feed, buffer=None):
     return dict(day=str(day),items=list(items.values()),coverage=good)
 
 
+def advance_daily(base, key, now, connection=HTTPSConnection, clock=time.monotonic):
+    """Only resume already staged work. No securities, dates or SQL cross this interface."""
+    local = now.astimezone(JST)
+    seconds = (local.hour*60 + local.minute - 1230)*60 + local.second
+    if local.weekday() >= 5 or not 0 <= seconds < 305:
+        return
+    end = clock() + 305 - seconds
+    client = connection(urlsplit(base).hostname, timeout=10)
+    try:
+        for index in range(130):
+            if clock() >= end:
+                break
+            client.request('POST', '/internal/line-delivery',
+                           body=b'{"kind":"daily","action":"advance"}',
+                           headers={'Authorization': 'Bearer '+key, 'Content-Type': 'application/json'})
+            response = client.getresponse()
+            if response.status != 200:
+                break
+            result = json.loads(response.read(1024))
+            if result.get('state') == 'idle' and index < 4:
+                time.sleep(6)
+                continue
+            if result.get('state') != 'calculating':
+                print('Evening calculation', index+1, 'requests, published', result.get('state') == 'ready')
+                break
+    except (OSError, ValueError, HTTPException):
+        print('Calculation interrupted. Scheduled recovery will resume.')
+    finally:
+        client.close()
+
+
 def process(mode, env, now, call=api, collect=weekly):
     base = env['REVIEW_BASE_URL']
     key = env['REVIEW_DELIVERY_KEY']
@@ -105,6 +138,8 @@ def process(mode, env, now, call=api, collect=weekly):
         return 'feeds ready'
     if mode not in (*kinds, 'automatic', 'recovery'):
         raise ValueError('mode')
+    if mode == 'daily' and call is api:
+        advance_daily(base, key, now)
     failures = []
     outcomes = []
     local = now.astimezone(JST)
