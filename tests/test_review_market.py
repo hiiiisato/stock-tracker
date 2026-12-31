@@ -30,6 +30,8 @@ class IndependentMarket(unittest.TestCase):
                                       lambda *_:('開示原文','sha'),lambda _:None)
         r=invoke(None)
         self.assertTrue(r['complete'])
+        self.assertEqual(r['facts']['sectors'],[['業種',1,6]])
+        self.assertAlmostEqual(r['facts']['themes'][0][1],1/6,places=3)
         self.assertEqual(r['cards'][0]['category'],'earnings_up')
         self.assertEqual(len(r['cards'][0]['related']),1)
         self.assertIsNone(invoke(r))
