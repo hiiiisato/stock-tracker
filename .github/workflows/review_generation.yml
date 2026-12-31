@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [funds, daily, weekly, weekly_cached, ai]
+        options: [funds, daily, weekly, weekly_cached, ai, market]
         required: true
       source:
         type: string
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   generate:
-    if: github.ref == 'refs/heads/master' && github.event.repository.private == false
+    if: inputs.mode != 'market' && github.ref == 'refs/heads/master' && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 38
     env:
@@ -78,3 +78,34 @@ jobs:
           REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+
+  market:
+    if: >-
+      github.ref == 'refs/heads/master' && github.event.repository.private == false &&
+      (inputs.mode == 'market' || (inputs.mode == 'ai' && inputs.source == 'cloudflare'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    concurrency:
+      group: independent-market
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests pymysql python-dotenv pdfplumber beautifulsoup4 xlrd lxml
+      - name: Refresh official rights, dividend forecasts and disclosure analysis
+        env:
+          REVIEW_DELIVERY_KEY: ${{ secrets.REVIEW_DELIVERY_KEY }}
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
+          REVIEW_FREE_KEY_DIGEST: ${{ secrets.REVIEW_FREE_KEY_DIGEST }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          JQUANTS_API_KEY: unused
+          TIDB_HOST: localhost.invalid
+          TIDB_USER: unused
+          TIDB_PASSWORD: unused
+          TZ: Asia/Tokyo
+          MARKET_SLOT: ${{ inputs.mode == 'ai' && inputs.scheduled_for || '' }}
+        run: python review_market.py
