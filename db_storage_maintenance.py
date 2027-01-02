@@ -913,6 +913,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="TiDB ストレージ・RU 監視・全件検証バックアップ・安全整理ツール")
     parser.add_argument("--audit", action="store_true", help="現在の容量・推計/実測・RU予測を表示")
     parser.add_argument("--backup-dir", type=Path, help="削除対象スナップショットを新規ディレクトリへ退避＆全件検証")
+    parser.add_argument("--screening-only", action="store_true", help="バックアップ対象をscreening_snapshotsのみに限定")
     parser.add_argument("--verify-backup", type=Path, help="既存バックアップの全件復元検証を実行")
     parser.add_argument("--verified-backup-dir", type=Path, help="削除実行時に必須となる検証済みバックアップディレクトリ")
     parser.add_argument("--compact-screening", action="store_true", help="screening_snapshotsを最新2世代へ安全切替（旧表保持）")
@@ -943,6 +944,7 @@ def main() -> int:
             retention_days=args.retention_days,
             keep_per_code=args.keep_per_code,
             price_read_limit=args.read_limit,
+            include_price_snapshots=not args.screening_only,
         )
     if args.verify_backup:
         out["verify_backup"] = verify_backup(args.verify_backup)
