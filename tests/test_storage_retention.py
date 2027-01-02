@@ -68,6 +68,16 @@ class _InMemoryScreeningCursor:
                 ready = [r for r in self.rows if r["status"] == "ready"]
                 ready.sort(key=lambda r: (r["snapshot_date"], -r["published_at"].timestamp(), r["snapshot_id"]))
             self._last_result = [(r["snapshot_id"], r["snapshot_date"]) for r in ready]
+        elif s.startswith("SELECT snapshot_id, snapshot_date, content_digest, status, row_count, quality_json, financial_formula_version, payload, created_at, published_at FROM screening_snapshots WHERE snapshot_id IN"):
+            wanted = set(params)
+            self._last_result = [
+                (
+                    r["snapshot_id"], r["snapshot_date"], r["content_digest"], r["status"],
+                    r["row_count"], r["quality_json"], r["financial_formula_version"],
+                    r["payload"], r["created_at"], r["published_at"],
+                )
+                for r in self.rows if r["snapshot_id"] in wanted
+            ]
         elif s.startswith("DELETE FROM screening_snapshots WHERE snapshot_id IN"):
             drop_set = set(params)
             before = len(self.rows)
@@ -190,20 +200,45 @@ class StorageRetentionTest(unittest.TestCase):
             self.assertEqual(0, cur.deletes)
             self.assertEqual(3, len(cur.rows))
 
-    def test_publish_skips_identical_content_and_prunes_when_enabled(self):
+    def test_publish_skips_identical_content_and_prunes_only_after_verified_backup(self):
         cur = _InMemoryScreeningCursor()
         d = date(2026, 12, 30)
 
-        sid1 = publish_snapshot(cur, d, [self._stock(3000)], auto_prune=True)
-        sid1_again = publish_snapshot(cur, d, [self._stock(3000)], auto_prune=True)
-        self.assertEqual(sid1, sid1_again)
-        self.assertEqual(1, cur.inserts)
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_dir = Path(tmp) / "auto_prune_archive"
+            sid1 = publish_snapshot(cur, d, [self._stock(3000)], auto_prune=True, archive_dir=archive_dir)
+            sid1_again = publish_snapshot(cur, d, [self._stock(3000)], auto_prune=True, archive_dir=archive_dir)
+            self.assertEqual(sid1, sid1_again)
+            self.assertEqual(1, cur.inserts)
 
-        sid2 = publish_snapshot(cur, d, [self._stock(3100)], auto_prune=True)
-        sid3 = publish_snapshot(cur, d, [self._stock(3200)], auto_prune=True)
-        self.assertEqual(1, cur.deletes)
-        self.assertEqual({sid2, sid3}, {r["snapshot_id"] for r in cur.rows})
-        self.assertEqual(DEFAULT_KEEP_VERSIONS, len(cur.rows))
+            sid2 = publish_snapshot(cur, d, [self._stock(3100)], auto_prune=True, archive_dir=archive_dir)
+
+            # 退避先未設定（SCREENING_PRUNE_ARCHIVE_DIR 未設定）では自動削除を実行しない
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SCREENING_PRUNE_ARCHIVE_DIR", None)
+                sid3 = publish_snapshot(cur, d, [self._stock(3200)], auto_prune=True, archive_dir=None)
+            self.assertEqual(0, cur.deletes)
+            self.assertEqual(3, len(cur.rows))
+
+            # バックアップ失敗時は自動削除を実行しない（ファイルが存在するパスをディレクトリ扱いして失敗させる）
+            bad_path = Path(tmp) / "not_a_dir"
+            bad_path.write_text("file", encoding="utf-8")
+            sid4 = publish_snapshot(cur, d, [self._stock(3300)], auto_prune=True, archive_dir=bad_path)
+            self.assertEqual(0, cur.deletes)
+            self.assertEqual(4, len(cur.rows))
+
+            # 正常な退避先が指定された場合のみ、全件検証付きバックアップ後に2世代へ自動整理される
+            sid5 = publish_snapshot(cur, d, [self._stock(3400)], auto_prune=True, archive_dir=archive_dir)
+            self.assertEqual(3, cur.deletes)
+            self.assertEqual({sid4, sid5}, {r["snapshot_id"] for r in cur.rows})
+            self.assertEqual(DEFAULT_KEEP_VERSIONS, len(cur.rows))
+            archived_gz = list(archive_dir.glob("screening_auto_prune_*.jsonl.gz"))
+            archived_sha = list(archive_dir.glob("screening_auto_prune_*.sha256"))
+            self.assertEqual(1, len(archived_gz))
+            self.assertEqual(1, len(archived_sha))
+            with gzip.open(archived_gz[0], "rt", encoding="utf-8") as gz:
+                restored_ids = {json.loads(line)["snapshot_id"] for line in gz}
+            self.assertEqual({sid1, sid2, sid3}, restored_ids)
 
     def test_verify_backup_catches_corruption_after_50th_record_and_verifies_isolated_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

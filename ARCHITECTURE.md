@@ -126,20 +126,23 @@ AIファンド・資金フロー・日次レポートも旧 `stock_fundamentals.
 現在版の前日比は直近14日間の公開価格から最終行を選ぶ。範囲内に行がない銘柄だけを小分けで遡り、
 最終行の前日比がNULLの場合はそのまま保存する。
 同一日付の最新 `ready` 版と内容digest・計算式版が完全一致する場合は再保存を行わない。
-また、各 `snapshot_date` の保持世代は最新＋直前障害復旧用の **2世代** とし、バックアップ取得・完全検証完了後に
-`SCREENING_AUTO_PRUNE_ENABLED=1` を有効化した場合のみ自動整理を行う（既定は無効）。
+また、各 `snapshot_date` の保持世代は最新＋直前障害復旧用の **2世代** とし、`daily.yml` / `misc_batch.yml` 上で
+`SCREENING_AUTO_PRUNE_ENABLED=1` と `SCREENING_PRUNE_ARCHIVE_DIR` を有効化して継続運用する。
+自動削除時は削除対象を事前に gzip JSONL + SHA-256 へ退避し、全件デコード＆`content_digest` 検証に成功した場合のみ
+`DELETE` を実行する（退避先未設定・バックアップ/検証失敗時は削除を中止）。退避ファイルは GitHub Actions Artifact
+として 90 日間クラウド保存され、Mac の起動状態に依存しない。
 部分再計算（`rebuild_codes`）では、`source_series_revision` を除く実質データ列に変化がある過去週だけを再公開する。
 
 ### ストレージ保持契約と容量・RU監視
 
 TiDB Starter無料枠（5.00 GiB / 50M RU）を維持するため、`price_source_snapshots` の日次自動整理は
-バックアップ取得・完全検証完了後に `PRICE_SNAPSHOT_AUTO_PRUNE_ENABLED=1` で有効化する（既定は無効）。
+現時点では保留（`PRICE_SNAPSHOT_AUTO_PRUNE_ENABLED` は既定無効）とする。
 自動整理は必ずSQL側の読取上限（`read_limit`）と書込上限（`max_delete`）を設け、全件読取を行わない。
 行数に依存せず、取得目的（`purpose`）・`split_events`・`official_window`・期間幅（21日超）・参照関係（`original_id`）・
 保留/修復中状態・判定不能データ（展開不能・NULL日付等）を保護対象とし、`legacy` / `official_document` / `jquants` /
 `split_adjusted` とともに保持する。
 `db_storage_maintenance.py` は以下を担当する。
-- 容量・RU監視（`--audit`）：DB論理サイズ、固定係数(1.39x)による参考推計値、TiDB管理画面の実測値（`TIDB_CONSOLE_ACTUAL_GIB` 等）を明確に区別し、月間RU予測（4,000万警告 / 4,500万超過防止）と合わせて非必須処理停止・本人承認要否を判定。`daily_run.py` 末尾から実行。
+- 容量・RU監視と自動制御（`--audit` / `--check-guard`）：DB論理サイズ（`LIMIT 20` サーバー内 `OCTET_LENGTH` 集計で Egress 極小）、固定係数(1.39x)による参考推計値、TiDB管理画面の実測値（`TIDB_CONSOLE_ACTUAL_GIB` 等）を明確に区別。容量 4.25 GiB 以上／月間RU予測 4,000 万以上で警告、容量 4.50 GiB 以上／月間RU予測 4,500 万以上で `allow_non_essential=false` とし、`daily_run.py`（`money_flow` / `events` / `edinet_business`）および `misc_batch.yml`（`financials_edinet` / `theme_master` / `company_profile` / `--refresh-pending`）の非必須処理を自動保留して本人承認を要求する。
 - 復元可能バックアップ＆全件検証（`--backup-dir`）：Git管理外の専用新規ディレクトリへ退避（上書き禁止）し、先頭サンプリングなしで全件のSHA-256、Base64/zlib/JSON展開、`content_digest`・ID完全一致、隔離SQLite環境への全件復元試験を実行。
 - 安全切替（`--compact-screening --verified-backup-dir`）：検証済みバックアップ必須・削除対象を検証済みIDに限定・名前付きロックと同時更新検知付きで新表へ切替え、旧テーブルは `screening_snapshots_archive_*` として保持（自動DROP禁止）。機能検証後に `--drop-archive-table ... --confirm-verified` で明示削除する。
 

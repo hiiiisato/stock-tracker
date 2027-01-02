@@ -307,7 +307,11 @@ def _quality(stocks: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+import base64
+from datetime import datetime, timezone
+import gzip
 import os
+from pathlib import Path
 
 DEFAULT_KEEP_VERSIONS = 2
 
@@ -321,14 +325,97 @@ def is_auto_prune_enabled() -> bool:
     )
 
 
+def get_prune_archive_dir() -> Path | None:
+    raw = os.environ.get("SCREENING_PRUNE_ARCHIVE_DIR", "").strip()
+    return Path(raw) if raw else None
+
+
+def _backup_and_verify_screening_ids(cur, target_ids: list[str], archive_dir: Path) -> Path:
+    """削除対象 screening_snapshots を gzip JSONL へ書き出し、全件デコード＆ハッシュ検証する。
+
+    失敗時は例外を送出し、呼び出し元が DELETE を実行しないことを保証する。
+    """
+    archive_dir = Path(archive_dir)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    out_path = archive_dir / f"screening_auto_prune_{ts}.jsonl.gz"
+    sha_path = archive_dir / f"screening_auto_prune_{ts}.sha256"
+    if out_path.exists() or sha_path.exists():
+        raise FileExistsError(f"既存の退避ファイルを上書きできません: {out_path}")
+
+    written_ids: list[str] = []
+    with gzip.open(out_path, "wt", encoding="utf-8") as gz:
+        for i in range(0, len(target_ids), 20):
+            chunk = target_ids[i:i + 20]
+            placeholders = ",".join(["%s"] * len(chunk))
+            cur.execute(
+                "SELECT snapshot_id, snapshot_date, content_digest, status, row_count, "
+                "quality_json, financial_formula_version, payload, created_at, published_at "
+                f"FROM screening_snapshots WHERE snapshot_id IN ({placeholders})",
+                chunk,
+            )
+            for r in cur.fetchall() or []:
+                raw_payload = bytes(r[7])
+                rec = {
+                    "snapshot_id": str(r[0]),
+                    "snapshot_date": str(r[1]),
+                    "content_digest": str(r[2]),
+                    "status": str(r[3]),
+                    "row_count": int(r[4]),
+                    "quality_json": r[5],
+                    "financial_formula_version": r[6],
+                    "payload_sha256": hashlib.sha256(raw_payload).hexdigest(),
+                    "payload_b64": base64.b64encode(raw_payload).decode("ascii"),
+                    "created_at": str(r[8]) if r[8] is not None else None,
+                    "published_at": str(r[9]) if r[9] is not None else None,
+                }
+                gz.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                written_ids.append(str(r[0]))
+
+    if sorted(written_ids) != sorted(target_ids):
+        out_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"バックアップ件数が削除対象IDと一致しません: written={len(written_ids)} expected={len(target_ids)}"
+        )
+
+    # 全件デコード・ハッシュ・content_digest 検証（サンプリング禁止）
+    verified_ids: list[str] = []
+    with gzip.open(out_path, "rt", encoding="utf-8") as gz:
+        for line in gz:
+            rec = json.loads(line)
+            raw = base64.b64decode(rec["payload_b64"])
+            if hashlib.sha256(raw).hexdigest() != rec["payload_sha256"]:
+                raise ValueError(f"payload_sha256 不一致: {rec['snapshot_id']}")
+            decompressed = zlib.decompress(raw)
+            if hashlib.sha256(decompressed).hexdigest() != rec["content_digest"]:
+                raise ValueError(f"content_digest 不一致: {rec['snapshot_id']}")
+            parsed = json.loads(decompressed)
+            if not isinstance(parsed, list):
+                raise ValueError(f"screening payload 形式不正: {rec['snapshot_id']}")
+            verified_ids.append(str(rec["snapshot_id"]))
+
+    if sorted(verified_ids) != sorted(target_ids):
+        raise ValueError("検証済みID集合が削除対象ID集合と一致しません")
+
+    file_sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    sha_path.write_text(f"{file_sha}  {out_path.name}\n", encoding="utf-8")
+    return out_path
+
+
 def prune_snapshot_versions(
     cur,
     snapshot_date: date | None = None,
     *,
     keep_versions: int = DEFAULT_KEEP_VERSIONS,
     exclude_id: str | None = None,
+    archive_dir: Path | None = None,
+    require_backup: bool = False,
 ) -> int:
-    """各snapshot_dateのready版を最新keep_versions世代に制限し、古い世代を削除する。"""
+    """各snapshot_dateのready版を最新keep_versions世代に制限し、古い世代を削除する。
+
+    require_backup=True の場合、削除対象を archive_dir へ退避・全件検証できた場合のみ
+    DELETE を実行する。退避先未設定またはバックアップ・検証失敗時は削除しない。
+    """
     if keep_versions < 0:
         raise ValueError("keep_versions must be >= 0")
     if not hasattr(cur, "fetchall"):
@@ -360,6 +447,18 @@ def prune_snapshot_versions(
             to_delete.append(sid)
     if not to_delete:
         return 0
+
+    if require_backup:
+        resolved_dir = archive_dir if archive_dir is not None else get_prune_archive_dir()
+        if resolved_dir is None:
+            print("[screening_snapshot] SCREENING_PRUNE_ARCHIVE_DIR 未設定のため自動削除をスキップします")
+            return 0
+        try:
+            _backup_and_verify_screening_ids(cur, to_delete, resolved_dir)
+        except Exception as exc:
+            print(f"[screening_snapshot] バックアップ/検証失敗のため自動削除を中止します: {exc}")
+            return 0
+
     deleted = 0
     for i in range(0, len(to_delete), 200):
         chunk = to_delete[i:i + 200]
@@ -379,11 +478,12 @@ def publish_snapshot(
     *,
     keep_versions: int = DEFAULT_KEEP_VERSIONS,
     auto_prune: bool | None = None,
+    archive_dir: Path | None = None,
 ) -> str:
     """完成済みpayloadを1行で保存し、途中状態を公開しない。
 
-    同一内容の再保存を禁止する。旧世代の自動削除はバックアップ完了後に明示有効化
-    （SCREENING_AUTO_PRUNE_ENABLED=1 または auto_prune=True）した場合のみ実行する。
+    同一内容の再保存を禁止する。旧世代の自動削除は SCREENING_AUTO_PRUNE_ENABLED=1
+    （または auto_prune=True）かつバックアップ・全件検証に成功した場合のみ実行する。
     """
     if auto_prune is None:
         auto_prune = is_auto_prune_enabled()
@@ -437,7 +537,13 @@ def publish_snapshot(
         and latest_same_date[2] == FINANCIAL_FORMULA_VERSION
     ):
         if auto_prune:
-            prune_snapshot_versions(cur, snapshot_date, keep_versions=keep_versions)
+            prune_snapshot_versions(
+                cur,
+                snapshot_date,
+                keep_versions=keep_versions,
+                archive_dir=archive_dir,
+                require_backup=True,
+            )
         return snapshot_id
 
     quality_json = json.dumps(quality, ensure_ascii=False, sort_keys=True)
@@ -451,6 +557,8 @@ def publish_snapshot(
             snapshot_date,
             keep_versions=keep_versions - 1,
             exclude_id=snapshot_id,
+            archive_dir=archive_dir,
+            require_backup=True,
         )
 
     cur.execute("""

@@ -670,18 +670,42 @@ def run(
         _log("rankings", "failed", error=str(e))
         critical_failures.append(f"rankings: {e}")
 
+    # 無料枠超過を防ぐ自動制御（容量4.50GiB以上または月間RU予測4,500万以上なら非必須処理を自動保留）
+    allow_non_essential = True
+    free_tier_guard_reasons: list[str] = []
+    if not rankings_only:
+        try:
+            from db_storage_maintenance import check_storage_budget
+            pre_storage = check_storage_budget()
+            pre_guard = pre_storage.get("guard", {})
+            allow_non_essential = bool(pre_guard.get("allow_non_essential", True))
+            free_tier_guard_reasons = list(pre_guard.get("reasons") or [])
+            if not allow_non_essential:
+                print(
+                    f"\n[無料枠ガード] CRITICAL ({free_tier_guard_reasons}): "
+                    "主要機能（日次価格・指標・スクリーニング・開示・日次レポート）を優先し、"
+                    "非必須処理（money_flow / events / edinet_business）を自動保留します（本人承認待ち）"
+                )
+                _log("free_tier_guard", "deferred", 0, error=",".join(free_tier_guard_reasons))
+        except Exception as e:
+            print(f"  [無料枠ガード] 事前判定スキップ: {e}")
+
     # 資金フロー週次集計（テーマ/業種/規模/スタイル別。直近26週を再計算=自己修復）
     # テーママスタ(theme_master)の同期は misc_batch.yml の夜間便で日次実行される
     # （みんかぶを正とし120テーマ/日巡回）。money_flow はDB上のマスタを参照するだけ。
     if not rankings_only:
-        print("\n[資金フロー] グループ別の週次売買代金シェアを集計中...")
-        try:
-            from money_flow import compute as compute_money_flow
-            n = compute_money_flow()
-            _log("money_flow", "done", n)
-        except Exception as e:
-            print(f"  エラー: {e}")
-            _log("money_flow", "failed", error=str(e))
+        if not allow_non_essential:
+            print("\n[資金フロー] 無料枠ガードにより自動保留（本人承認待ち）")
+            _log("money_flow", "deferred_free_tier_guard", 0, error=",".join(free_tier_guard_reasons))
+        else:
+            print("\n[資金フロー] グループ別の週次売買代金シェアを集計中...")
+            try:
+                from money_flow import compute as compute_money_flow
+                n = compute_money_flow()
+                _log("money_flow", "done", n)
+            except Exception as e:
+                print(f"  エラー: {e}")
+                _log("money_flow", "failed", error=str(e))
 
     # 日次レポート【速報版】を先に保存（数値系セクションはこの時点で全部揃っている。
     # AI変動理由・当日市況考察・当日開示は後段完了後の再保存とイブニング便で追記される）
@@ -724,25 +748,33 @@ def run(
 
     # ニュース収集（日次＋週次 TOP15）
     if not rankings_only:
-        print(f"\n[ニュース] 上昇/下落 ±{RESEARCH_THRESHOLD_PCT}%超えの材料を収集中...")
-        try:
-            n_d = research_top_movers(period="daily")
-            n_w = research_top_movers(period="weekly")
-            _log("events", "done", n_d + n_w)
-        except Exception as e:
-            print(f"  エラー: {e}")
-            _log("events", "failed", error=str(e))
+        if not allow_non_essential:
+            print("\n[ニュース] 無料枠ガードにより自動保留（本人承認待ち）")
+            _log("events", "deferred_free_tier_guard", 0, error=",".join(free_tier_guard_reasons))
+        else:
+            print(f"\n[ニュース] 上昇/下落 ±{RESEARCH_THRESHOLD_PCT}%超えの材料を収集中...")
+            try:
+                n_d = research_top_movers(period="daily")
+                n_w = research_top_movers(period="weekly")
+                _log("events", "done", n_d + n_w)
+            except Exception as e:
+                print(f"  エラー: {e}")
+                _log("events", "failed", error=str(e))
 
     # EDINET有報の「事業の内容」増分更新（直近7日に提出された有報のみ・年1回自動更新される）
     if not rankings_only:
-        print("\n[事業内容] EDINET有報の増分を確認中...")
-        try:
-            from edinet_business import run_incremental as edinet_biz_incremental
-            n = edinet_biz_incremental()
-            _log("edinet_business", "done", n)
-        except Exception as e:
-            print(f"  エラー: {e}")
-            _log("edinet_business", "failed", error=str(e))
+        if not allow_non_essential:
+            print("\n[事業内容] 無料枠ガードにより自動保留（本人承認待ち）")
+            _log("edinet_business", "deferred_free_tier_guard", 0, error=",".join(free_tier_guard_reasons))
+        else:
+            print("\n[事業内容] EDINET有報の増分を確認中...")
+            try:
+                from edinet_business import run_incremental as edinet_biz_incremental
+                n = edinet_biz_incremental()
+                _log("edinet_business", "done", n)
+            except Exception as e:
+                print(f"  エラー: {e}")
+                _log("edinet_business", "failed", error=str(e))
 
     # 日次レポートを生成してDBに蓄積（全ステップの後 = 開示・市況考察・資金フローが揃った状態）
     if not rankings_only:

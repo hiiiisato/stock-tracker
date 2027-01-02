@@ -251,7 +251,8 @@ def check_storage_budget(cur=None) -> dict[str, Any]:
                 continue
             exprs = ", ".join(f"COALESCE(AVG(OCTET_LENGTH(`{c}`)), 0)" for c in cols)
             col_list = ", ".join(f"`{c}`" for c in cols)
-            cur.execute(f"SELECT {exprs} FROM (SELECT {col_list} FROM `{tname}` LIMIT 100) s")
+            # サーバー側で OCTET_LENGTH の平均値のみ集計して返すため、外部転送(Egress)は数百バイト未満
+            cur.execute(f"SELECT {exprs} FROM (SELECT {col_list} FROM `{tname}` LIMIT 20) s")
             avgs = cur.fetchone() or ()
             est_bytes = int(sum(float(a or 0) for a in avgs) * cnt)
             lob_bytes_by_table[tname] = est_bytes
@@ -912,6 +913,7 @@ def prune_obsolete_price_snapshots(
 def main() -> int:
     parser = argparse.ArgumentParser(description="TiDB ストレージ・RU 監視・全件検証バックアップ・安全整理ツール")
     parser.add_argument("--audit", action="store_true", help="現在の容量・推計/実測・RU予測を表示")
+    parser.add_argument("--check-guard", action="store_true", help="無料枠ガードを判定しGITHUB_OUTPUTへ出力")
     parser.add_argument("--backup-dir", type=Path, help="削除対象スナップショットを新規ディレクトリへ退避＆全件検証")
     parser.add_argument("--screening-only", action="store_true", help="バックアップ対象をscreening_snapshotsのみに限定")
     parser.add_argument("--verify-backup", type=Path, help="既存バックアップの全件復元検証を実行")
@@ -929,14 +931,24 @@ def main() -> int:
     args = parser.parse_args()
 
     out: dict[str, Any] = {}
-    if args.audit or not any((
+    if args.audit or args.check_guard or not any((
         args.backup_dir,
         args.verify_backup,
         args.compact_screening,
         args.drop_archive_table,
         args.prune_price_snapshots,
     )):
-        out["audit"] = check_storage_budget()
+        audit_res = check_storage_budget()
+        out["audit"] = audit_res
+        if args.check_guard:
+            guard = audit_res.get("guard", {})
+            allow_non_essential = bool(guard.get("allow_non_essential", True))
+            gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+            if gh_out:
+                with open(gh_out, "a", encoding="utf-8") as fh:
+                    fh.write(f"allow_non_essential={'true' if allow_non_essential else 'false'}\n")
+                    fh.write(f"guard_level={guard.get('level', 'ok')}\n")
+                    fh.write(f"requires_owner_approval={'true' if guard.get('requires_owner_approval') else 'false'}\n")
     if args.backup_dir:
         out["backup"] = backup_obsolete_snapshots(
             args.backup_dir,

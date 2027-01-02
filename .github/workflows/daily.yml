@@ -54,6 +54,13 @@ jobs:
           TIDB_PASSWORD:  ${{ secrets.TIDB_PASSWORD }}
           TIDB_DATABASE:  ${{ secrets.TIDB_DATABASE }}
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+          # スクリーニング旧世代の自動整理（全件検証付き退避が成功した場合のみ削除）
+          SCREENING_AUTO_PRUNE_ENABLED: '1'
+          SCREENING_PRUNE_ARCHIVE_DIR: ${{ runner.temp }}/screening_prune_archive
+          # 管理画面の実測値連携（設定時は推計値より優先して無料枠ガード判定に使用）
+          TIDB_CONSOLE_ACTUAL_GIB: ${{ vars.TIDB_CONSOLE_ACTUAL_GIB }}
+          TIDB_MONTHLY_RU_USED: ${{ vars.TIDB_MONTHLY_RU_USED }}
+          TIDB_MONTHLY_RU_DAY: ${{ vars.TIDB_MONTHLY_RU_DAY }}
           # AI要約・市況考察・開示分析に必須。未設定だとAI系が全てスキップされる
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # EDINET公式API（有報「事業の内容」の増分更新）。未設定だと該当ステップのみスキップ
@@ -105,6 +112,15 @@ jobs:
               python daily_run.py
             fi
           fi
+
+      - name: 自動整理済みスクリーニング旧世代バックアップを保存
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screening-prune-archive-daily-${{ github.run_id }}
+          path: ${{ runner.temp }}/screening_prune_archive
+          retention-days: 90
+          if-no-files-found: ignore
 
       - name: 結果サマリー
         if: always()
