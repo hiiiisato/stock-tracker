@@ -438,11 +438,24 @@ def _normalize_compare_value(val):
     return val
 
 
-def _history_row_changed(old_row, new_row) -> bool:
-    """price_stats_history の既存行と新規計算行を比較し、実質的な変化があるか返す。"""
+_NON_DATA_COMPARE_COLS = frozenset({"source_series_revision"})
+
+
+def _history_row_changed(old_row, new_row, cols=None) -> bool:
+    """price_stats_history の既存行と新規計算行を比較し、実質的な変化があるか返す。
+
+    価格系列の版番号（source_series_revision）だけが変わって株価・テクニカル・
+    財務指標・計算式版のいずれも変化していない場合は False を返し、
+    過去全期間の不要な再公開を防ぐ。分割調整や財務訂正で数値が変われば True。
+    """
     if len(old_row) != len(new_row):
         return True
-    for old_val, new_val in zip(old_row, new_row):
+    col_names = cols if cols is not None else (
+        HISTORY_COLS if len(old_row) == len(HISTORY_COLS) else None
+    )
+    for idx, (old_val, new_val) in enumerate(zip(old_row, new_row)):
+        if col_names is not None and col_names[idx] in _NON_DATA_COMPARE_COLS:
+            continue
         if _normalize_compare_value(old_val) != _normalize_compare_value(new_val):
             return True
     return False

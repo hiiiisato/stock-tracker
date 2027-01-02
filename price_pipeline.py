@@ -123,7 +123,9 @@ def publish_yahoo_code(code: str, rows: list[dict], *, until: date,
     with db() as cur:
         # 台帳が未確定・既存公式値と不一致の場合も、今回受け取った原本を失わない。
         original_id = snapshot(cur,code,"yahoo","provider_observation",rows,
-                               split_events=getattr(rows,"split_events",[]))
+                               split_events=getattr(rows,"split_events",[]),
+                               purpose="repair" if force_full else "daily_incremental",
+                               force_full=bool(force_full))
     today = jst_today()
     actions = (action_cache if action_cache is not None else load_actions()).get(code, [])
     digest = actions_digest(actions, today)
@@ -171,7 +173,9 @@ def publish_yahoo_code(code: str, rows: list[dict], *, until: date,
         with db() as cur:
             # 全履歴を再取得した時だけ、その原本を別スナップショットとして残す。
             original_id = snapshot(cur, code, "yahoo", "provider_observation", rows,
-                                   split_events=getattr(rows, "split_events", []))
+                                   split_events=getattr(rows, "split_events", []),
+                                   purpose="full_history",
+                                   full=True)
     observed_at = getattr(rows, "observed_at", None)
     source_events = getattr(rows, "split_events", [])
     _source_events_verified(code, rows, actions, allow_lookup=allow_official_lookup)
@@ -320,7 +324,9 @@ def publish_yahoo_code(code: str, rows: list[dict], *, until: date,
         lock_code(cur, code)
         backup_legacy(cur, code)
         sid = snapshot(cur, code, "normalization", basis, normalized, original_id=original_id,
-                       volume_basis=volume_basis, basis_date=str(today), official_window=official_window)
+                       volume_basis=volume_basis, basis_date=str(today), official_window=official_window,
+                       purpose="split_adjustment" if basis == "split_adjusted" else ("full_history" if full else "daily_incremental"),
+                       full=bool(full))
         if full:
             cur.execute("UPDATE daily_prices SET price_basis=NULL,price_version=NULL WHERE code=%s AND date < %s AND price_basis=%s",
                         (code, normalized[0]["date"], "raw"))
@@ -447,9 +453,11 @@ def store_yahoo_batches(batches: dict[str, list[dict]], until: date) -> int:
     # 各銘柄の価格・公開状態は従来どおり銘柄単位のトランザクションで確定済み。
     with db() as cur:
         bump_generation(cur)
-        # 日次増分スナップショットが無限に蓄積しないよう、保持期間外の古い通常行を一定件数ずつ整理する。
-        from price_store import prune_routine_snapshots
-        prune_routine_snapshots(cur, max_delete=10000)
+        # バックアップ取得・完全検証完了後に環境変数で有効化した場合のみ、
+        # 読取・書込上限付きで通常日次スナップショットを自動整理する。
+        from price_store import is_price_snapshot_auto_prune_enabled, prune_routine_snapshots
+        if is_price_snapshot_auto_prune_enabled():
+            prune_routine_snapshots(cur, read_limit=5000, max_delete=2000)
     if errors:
         raise PricePublicationHeld(count,errors)
     return count

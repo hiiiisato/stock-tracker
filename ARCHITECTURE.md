@@ -126,21 +126,22 @@ AIファンド・資金フロー・日次レポートも旧 `stock_fundamentals.
 現在版の前日比は直近14日間の公開価格から最終行を選ぶ。範囲内に行がない銘柄だけを小分けで遡り、
 最終行の前日比がNULLの場合はそのまま保存する。
 同一日付の最新 `ready` 版と内容digest・計算式版が完全一致する場合は再保存を行わない。
-また、各 `snapshot_date` の保持世代は最新＋直前障害復旧用の **2世代** に自動制限し、3世代目以降の
-旧世代は公開時の同一トランザクションで自動整理する。部分再計算（`rebuild_codes`）では、
-対象銘柄の既存履歴行に実質的な変化がある過去週だけを再公開する。
+また、各 `snapshot_date` の保持世代は最新＋直前障害復旧用の **2世代** とし、バックアップ取得・完全検証完了後に
+`SCREENING_AUTO_PRUNE_ENABLED=1` を有効化した場合のみ自動整理を行う（既定は無効）。
+部分再計算（`rebuild_codes`）では、`source_series_revision` を除く実質データ列に変化がある過去週だけを再公開する。
 
-### ストレージ保持契約と容量監視
+### ストレージ保持契約と容量・RU監視
 
-TiDB Starter無料枠（5.00 GiB / 50M RU）を維持するため、`price_source_snapshots` の日次増分
-（`source IN ('yahoo','normalization')` かつ `basis IN ('provider_observation','raw')` かつ `row_count <= 30`）は、
-直近14日以内または各 `(code, source, basis)` の最新2件を残して古い通常行を自動整理する。
-移行前原本（`legacy`）、公式PDF/Excel（`official_document`）、J-Quants公式照合（`jquants`）、
-分割調整原本（`split_adjusted`）、全履歴再取得・修復原本（`row_count > 30`）は保護対象として保持する。
-`db_storage_maintenance.py` は通常テーブル＋主要LOBの実容量監視（4.25 GiB警告 / 4.50 GiB異常）、
-削除対象データの復元可能バックアップ（gzip JSONL + SHA-256 + 自動復元検証）、
-`screening_snapshots` の原子的コンパクション（新表コピー→検証→RENAME→旧表DROP）を担当し、
-`daily_run.py` 末尾で日次監視を実行する。
+TiDB Starter無料枠（5.00 GiB / 50M RU）を維持するため、`price_source_snapshots` の日次自動整理は
+バックアップ取得・完全検証完了後に `PRICE_SNAPSHOT_AUTO_PRUNE_ENABLED=1` で有効化する（既定は無効）。
+自動整理は必ずSQL側の読取上限（`read_limit`）と書込上限（`max_delete`）を設け、全件読取を行わない。
+行数に依存せず、取得目的（`purpose`）・`split_events`・`official_window`・期間幅（21日超）・参照関係（`original_id`）・
+保留/修復中状態・判定不能データ（展開不能・NULL日付等）を保護対象とし、`legacy` / `official_document` / `jquants` /
+`split_adjusted` とともに保持する。
+`db_storage_maintenance.py` は以下を担当する。
+- 容量・RU監視（`--audit`）：DB論理サイズ、固定係数(1.39x)による参考推計値、TiDB管理画面の実測値（`TIDB_CONSOLE_ACTUAL_GIB` 等）を明確に区別し、月間RU予測（4,000万警告 / 4,500万超過防止）と合わせて非必須処理停止・本人承認要否を判定。`daily_run.py` 末尾から実行。
+- 復元可能バックアップ＆全件検証（`--backup-dir`）：Git管理外の専用新規ディレクトリへ退避（上書き禁止）し、先頭サンプリングなしで全件のSHA-256、Base64/zlib/JSON展開、`content_digest`・ID完全一致、隔離SQLite環境への全件復元試験を実行。
+- 安全切替（`--compact-screening --verified-backup-dir`）：検証済みバックアップ必須・削除対象を検証済みIDに限定・名前付きロックと同時更新検知付きで新表へ切替え、旧テーブルは `screening_snapshots_archive_*` として保持（自動DROP禁止）。機能検証後に `--drop-archive-table ... --confirm-verified` で明示削除する。
 
 ### 株式分割・併合に関する稼働構成
 
@@ -418,8 +419,8 @@ misc_batch は1日1回の巡回枠（EDINET 100件/日・会社概要 150件/日
   `screening_snapshot.py` を通して公開用の完成版を作る。`screening_metrics_current` は最新日の行だけを返す
   通常便の全銘柄価格は直近の対象日と最大500日の計算窓を含む範囲で読む。古い価格系列は修復対象の銘柄だけを読み、
   週の最終取引日は市場全体の公開価格から決める。バックフィルと式版変更時は従来の全価格期間を読む。
-- `screening_snapshot.py` — 現在画面とバックテストの共通読取モデル。同じ指標定義・NULLルールでAPI行を作り、`ready` の完成版だけを返す。財務未取得は不合格(0)ではなくNULLとする。同一内容の再保存をスキップし、各日付の保持世代を最新＋直前復旧用の2世代に自動制限する
-- `db_storage_maintenance.py` — TiDB無料枠(5.00 GiB)維持のための容量監視（`--audit`）、削除対象スナップショットの復元可能バックアップ＆自動復元検証（`--backup-dir`）、`screening_snapshots` の原子的コンパクション（`--compact-screening`）、`price_source_snapshots` の古い通常日次行パージ（`--prune-price-snapshots`）を担当。`daily_run.py` 末尾から容量監視を実行する
+- `screening_snapshot.py` — 現在画面とバックテストの共通読取モデル。同じ指標定義・NULLルールでAPI行を作り、`ready` の完成版だけを返す。財務未取得は不合格(0)ではなくNULLとする。同一内容の再保存をスキップし、バックアップ完了後に環境変数で有効化した場合のみ各日付を最新＋直前復旧用の2世代に自動制限する
+- `db_storage_maintenance.py` — TiDB無料枠(5.00 GiB / 50M RU)維持のための容量・RU監視（`--audit`）、Git管理外への上書き禁止バックアップ＆全件デコード・隔離SQLite復元検証（`--backup-dir`）、検証済みバックアップ必須・ロック付き・旧表アーカイブ保持の安全切替（`--compact-screening`）、明示アーカイブ削除（`--drop-archive-table --confirm-verified`）、読取・書込上限付きの日次原本整理（`--prune-price-snapshots`）を担当。`daily_run.py` 末尾から監視を実行する
 - `compute_theoretical.py` — はっしゃん式理論株価 → `theoretical_values`。係数は config.py
 - `theme_master.py` — **統一テーママスタ（みんかぶを正とする。2026-07再設計）**。
   minkabu.jp の全テーマ(~780)と**銘柄ごとの編集済み関連度(0-100)**を同期（kabutanと同じ

@@ -307,7 +307,18 @@ def _quality(stocks: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+import os
+
 DEFAULT_KEEP_VERSIONS = 2
+
+
+def is_auto_prune_enabled() -> bool:
+    """バックアップ取得・完全検証と本番整理が完了するまで既定で自動削除を無効化する。"""
+    return os.environ.get("SCREENING_AUTO_PRUNE_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def prune_snapshot_versions(
@@ -367,12 +378,15 @@ def publish_snapshot(
     stocks: Sequence[dict[str, Any]],
     *,
     keep_versions: int = DEFAULT_KEEP_VERSIONS,
+    auto_prune: bool | None = None,
 ) -> str:
     """完成済みpayloadを1行で保存し、途中状態を公開しない。
 
-    同一内容の再保存を禁止し、各snapshot_dateの保持世代を最新keep_versions件
-    （既定: 最新＋直前障害復旧用の2世代）に自動制限する。
+    同一内容の再保存を禁止する。旧世代の自動削除はバックアップ完了後に明示有効化
+    （SCREENING_AUTO_PRUNE_ENABLED=1 または auto_prune=True）した場合のみ実行する。
     """
+    if auto_prune is None:
+        auto_prune = is_auto_prune_enabled()
     if not stocks:
         raise ValueError("空のスクリーニングスナップショットは公開しない")
     codes = [str(stock.get("code") or "") for stock in stocks]
@@ -422,22 +436,22 @@ def publish_snapshot(
         and latest_same_date[1] == content_digest
         and latest_same_date[2] == FINANCIAL_FORMULA_VERSION
     ):
-        prune_snapshot_versions(cur, snapshot_date, keep_versions=keep_versions)
+        if auto_prune:
+            prune_snapshot_versions(cur, snapshot_date, keep_versions=keep_versions)
         return snapshot_id
 
     quality_json = json.dumps(quality, ensure_ascii=False, sort_keys=True)
     compressed_payload = zlib.compress(payload_json, level=9)
 
-    # 新規版の直前に、同一日付の既存世代を keep_versions - 1 件（既定1件＝直前復旧用）
-    # だけ残して古い世代を整理し、同一トランザクションで原子的INSERTする。
-    if keep_versions < 1:
-        raise ValueError("keep_versions must be >= 1")
-    prune_snapshot_versions(
-        cur,
-        snapshot_date,
-        keep_versions=keep_versions - 1,
-        exclude_id=snapshot_id,
-    )
+    if auto_prune:
+        if keep_versions < 1:
+            raise ValueError("keep_versions must be >= 1")
+        prune_snapshot_versions(
+            cur,
+            snapshot_date,
+            keep_versions=keep_versions - 1,
+            exclude_id=snapshot_id,
+        )
 
     cur.execute("""
         INSERT INTO screening_snapshots

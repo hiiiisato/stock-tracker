@@ -342,11 +342,73 @@ def _resolve_duplicate_pending_actions(cur) -> None:
                     (pending[0],))
 
 
+import os
+
 ROUTINE_SNAPSHOT_SOURCES = ("yahoo", "normalization")
 ROUTINE_SNAPSHOT_BASES = ("provider_observation", "raw")
-ROUTINE_SNAPSHOT_MAX_ROWS = 30
+ROUTINE_SNAPSHOT_MAX_SPAN_DAYS = 21
 ROUTINE_SNAPSHOT_RETENTION_DAYS = 14
 ROUTINE_SNAPSHOT_KEEP_PER_CODE = 2
+ROUTINE_SNAPSHOT_DEFAULT_READ_LIMIT = 5000
+ROUTINE_SNAPSHOT_DEFAULT_MAX_DELETE = 2000
+
+
+def is_price_snapshot_auto_prune_enabled() -> bool:
+    """バックアップ取得・完全検証が完了するまで日次の自動削除を既定で無効化する。"""
+    return os.environ.get("PRICE_SNAPSHOT_AUTO_PRUNE_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def classify_price_snapshot_protection(
+    *,
+    source: str,
+    basis: str,
+    date_from: date | None,
+    date_to: date | None,
+    payload: bytes | None,
+    referenced_ids: set[str] | None = None,
+    snapshot_id: str | None = None,
+    protected_codes: set[str] | None = None,
+    code: str | None = None,
+) -> tuple[bool, str]:
+    """行数に依存せず取得目的・参照関係・内容から保護要否を判定する。
+
+    Returns: (is_protected, reason)
+    判定できないデータは必ず (True, "unclassified_or_corrupt") として保護する。
+    """
+    if source not in ROUTINE_SNAPSHOT_SOURCES:
+        return True, f"protected_source:{source}"
+    if basis not in ROUTINE_SNAPSHOT_BASES:
+        return True, f"protected_basis:{basis}"
+    if snapshot_id and referenced_ids and snapshot_id in referenced_ids:
+        return True, "referenced_by_another_snapshot"
+    if code and protected_codes and code in protected_codes:
+        return True, "code_under_repair_or_held"
+    if date_from is None or date_to is None:
+        return True, "unknown_date_span"
+    if (date_to - date_from).days > ROUTINE_SNAPSHOT_MAX_SPAN_DAYS:
+        return True, "long_span_history_or_repair"
+    if not payload:
+        return True, "missing_payload"
+    try:
+        meta = json.loads(zlib.decompress(payload))
+    except Exception:
+        return True, "unreadable_payload"
+    if not isinstance(meta, dict):
+        return True, "non_dict_payload"
+    purpose = meta.get("purpose")
+    if purpose is not None and purpose != "daily_incremental":
+        return True, f"protected_purpose:{purpose}"
+    if meta.get("split_events"):
+        return True, "has_split_events"
+    if meta.get("official_window"):
+        return True, "has_official_window"
+    if meta.get("force_full") or meta.get("full"):
+        return True, "full_history_flag"
+    return False, "routine_daily_incremental"
 
 
 def snapshot(cur, code: str, source: str, basis: str, rows: list[dict], **metadata) -> str:
@@ -369,52 +431,107 @@ def prune_routine_snapshots(
     code: str | None = None,
     retention_days: int = ROUTINE_SNAPSHOT_RETENTION_DAYS,
     keep_per_code: int = ROUTINE_SNAPSHOT_KEEP_PER_CODE,
-    max_rows_filter: int = ROUTINE_SNAPSHOT_MAX_ROWS,
-    batch_size: int = 2000,
-    max_delete: int | None = None,
+    read_limit: int = ROUTINE_SNAPSHOT_DEFAULT_READ_LIMIT,
+    max_delete: int = ROUTINE_SNAPSHOT_DEFAULT_MAX_DELETE,
+    batch_size: int = 500,
+    allowed_ids: set[str] | None = None,
 ) -> int:
-    """通常の日次増分スナップショットの古い世代だけを安全に削除する。
+    """読み取り上限(read_limit)・書き込み上限(max_delete)付きで古い通常日次スナップショットを削除する。
 
-    保護対象（削除しない）:
-    - source IN ('legacy', 'official_document', 'jquants')
-    - basis = 'split_adjusted'（分割・併合調整時）
-    - row_count > max_rows_filter（全履歴再取得・異常修復時）
-    - observed_at >= UTC現在時刻 - retention_days
-    - 各 (code, source, basis) の最新 keep_per_code 件
+    全件取得してからPythonで絞り込むことは行わず、SQL側で observed_at < cutoff と
+    LIMIT read_limit を必ず適用する。取得目的・参照関係・内容から判定できない行は保護する。
     """
     if retention_days < 1 or keep_per_code < 1:
         raise ValueError("retention_days and keep_per_code must be >= 1")
+    if read_limit < 1 or max_delete < 1:
+        raise ValueError("read_limit and max_delete must be >= 1")
+
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=retention_days)
     where = [
         "source IN ('yahoo','normalization')",
         "basis IN ('provider_observation','raw')",
-        "row_count <= %s",
+        "observed_at < %s",
     ]
-    params: list = [max_rows_filter]
+    params: list = [cutoff]
     if code is not None:
         where.append("code=%s")
         params.append(code)
+    params.append(int(read_limit))
+
     cur.execute(
-        "SELECT id, code, source, basis, observed_at "
+        "SELECT id, code, source, basis, date_from, date_to, observed_at, payload "
         "FROM price_source_snapshots "
         f"WHERE {' AND '.join(where)} "
-        "ORDER BY code, source, basis, observed_at DESC, id DESC",
+        "ORDER BY observed_at ASC, id ASC "
+        "LIMIT %s",
         params,
     )
-    rows = cur.fetchall() or []
+    candidates = cur.fetchall() or []
+    if not candidates:
+        return 0
+
+    # 候補に含まれる銘柄のみを対象に、最新 keep_per_code 件の ID と保留/修復中状態を取得する（有界読取）
+    candidate_codes = sorted({str(r[1]) for r in candidates})
+    latest_keep_ids: set[str] = set()
+    protected_codes: set[str] = set()
+    referenced_ids: set[str] = set()
+
+    for i in range(0, len(candidate_codes), 200):
+        c_chunk = candidate_codes[i:i + 200]
+        ph = ",".join(["%s"] * len(c_chunk))
+        # 修復中・保留中コードは保護
+        try:
+            cur.execute(
+                f"SELECT code FROM price_adjustment_state WHERE code IN ({ph}) AND status <> 'published'",
+                c_chunk,
+            )
+            protected_codes.update(str(r[0]) for r in (cur.fetchall() or []))
+        except Exception:
+            # 状態表が参照できない場合は安全側で全候補コードを保護する
+            protected_codes.update(c_chunk)
+
+        for src, bas in (("yahoo", "provider_observation"), ("normalization", "raw")):
+            for c_one in c_chunk:
+                cur.execute(
+                    "SELECT id, payload FROM price_source_snapshots "
+                    "WHERE code=%s AND source=%s AND basis=%s "
+                    "ORDER BY observed_at DESC, id DESC LIMIT %s",
+                    (c_one, src, bas, int(keep_per_code)),
+                )
+                for keep_id, keep_payload in cur.fetchall() or []:
+                    latest_keep_ids.add(str(keep_id))
+                    if src == "normalization" and keep_payload:
+                        try:
+                            meta = json.loads(zlib.decompress(keep_payload))
+                            if isinstance(meta, dict) and meta.get("original_id"):
+                                referenced_ids.add(str(meta["original_id"]))
+                        except Exception:
+                            pass
+
     to_delete: list[str] = []
-    seen: dict[tuple[str, str, str], int] = {}
-    for sid, r_code, r_source, r_basis, observed_at in rows:
-        key = (str(r_code), str(r_source), str(r_basis))
-        cnt = seen.get(key, 0)
-        seen[key] = cnt + 1
-        if cnt < keep_per_code:
+    for sid, r_code, r_source, r_basis, d_from, d_to, _obs, payload in candidates:
+        sid_str = str(sid)
+        if allowed_ids is not None and sid_str not in allowed_ids:
             continue
-        if observed_at is not None and observed_at >= cutoff:
+        if sid_str in latest_keep_ids:
             continue
-        to_delete.append(sid)
-        if max_delete is not None and len(to_delete) >= max_delete:
+        is_protected, _reason = classify_price_snapshot_protection(
+            source=str(r_source),
+            basis=str(r_basis),
+            date_from=d_from,
+            date_to=d_to,
+            payload=payload,
+            referenced_ids=referenced_ids,
+            snapshot_id=sid_str,
+            protected_codes=protected_codes,
+            code=str(r_code),
+        )
+        if is_protected:
+            continue
+        to_delete.append(sid_str)
+        if len(to_delete) >= max_delete:
             break
+
     if not to_delete:
         return 0
     deleted = 0

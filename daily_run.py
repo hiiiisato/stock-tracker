@@ -760,25 +760,29 @@ def run(
             _log("daily_report", "failed", error=str(e))
             critical_failures.append(f"daily_report: {e}")
 
-    # ストレージ容量の軽量監視（無料枠 5.00 GiB 超過の予兆を早期検知する）
+    # ストレージ容量・RUの軽量監視（推計値と管理画面実測値を区別し、超過予兆を検知する）
     if not rankings_only:
         try:
             from db_storage_maintenance import check_storage_budget
             storage = check_storage_budget()
+            guard = storage.get("guard", {})
+            ru = storage.get("ru_budget", {})
             print(
-                f"\n[容量監視] status={storage['status']} "
+                f"\n[容量・RU監視] guard={guard.get('level')} "
                 f"logical={storage['logical_gib']:.2f}GiB "
-                f"est_physical={storage['estimated_physical_gib']:.2f}GiB "
-                f"lob={storage['lob_est_mb']}"
+                f"judged={storage['judged_gib']:.2f}GiB({storage['judged_source']}) "
+                f"ru_projected={ru.get('projected_monthly_ru')}"
             )
-            if storage["status"] != "ok":
+            if guard.get("requires_owner_approval"):
                 print(
-                    f"  [WARNING] TiDB容量が閾値を超過しています ({storage['status']}): "
-                    f"est_physical={storage['estimated_physical_gib']:.2f}GiB"
+                    f"  [CRITICAL] 無料枠超過の恐れ ({guard.get('reasons')}): "
+                    "非必須処理を保留し本人承認が必要です"
                 )
+            elif guard.get("level") == "warn":
+                print(f"  [WARNING] 容量または月間RUが警告閾値を超過しています ({guard.get('reasons')})")
             _log("storage_audit", "done", int(storage["logical_gib"] * 1024))
         except Exception as e:
-            print(f"  [容量監視] 取得スキップ: {e}")
+            print(f"  [容量・RU監視] 取得スキップ: {e}")
 
     elapsed = (datetime.now() - start).total_seconds()
     print(f"\n{'='*50}")
