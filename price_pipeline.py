@@ -447,6 +447,9 @@ def store_yahoo_batches(batches: dict[str, list[dict]], until: date) -> int:
     # 各銘柄の価格・公開状態は従来どおり銘柄単位のトランザクションで確定済み。
     with db() as cur:
         bump_generation(cur)
+        # 日次増分スナップショットが無限に蓄積しないよう、保持期間外の古い通常行を一定件数ずつ整理する。
+        from price_store import prune_routine_snapshots
+        prune_routine_snapshots(cur, max_delete=10000)
     if errors:
         raise PricePublicationHeld(count,errors)
     return count

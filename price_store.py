@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -342,6 +342,13 @@ def _resolve_duplicate_pending_actions(cur) -> None:
                     (pending[0],))
 
 
+ROUTINE_SNAPSHOT_SOURCES = ("yahoo", "normalization")
+ROUTINE_SNAPSHOT_BASES = ("provider_observation", "raw")
+ROUTINE_SNAPSHOT_MAX_ROWS = 30
+ROUTINE_SNAPSHOT_RETENTION_DAYS = 14
+ROUTINE_SNAPSHOT_KEEP_PER_CODE = 2
+
+
 def snapshot(cur, code: str, source: str, basis: str, rows: list[dict], **metadata) -> str:
     content = json.dumps({"rows": rows, **metadata}, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":"), default=str).encode()
@@ -354,6 +361,72 @@ def snapshot(cur, code: str, source: str, basis: str, rows: list[dict], **metada
          max(dates) if dates else None, datetime.now(timezone.utc).replace(tzinfo=None),
          len(rows), zlib.compress(content)))
     return identifier
+
+
+def prune_routine_snapshots(
+    cur,
+    *,
+    code: str | None = None,
+    retention_days: int = ROUTINE_SNAPSHOT_RETENTION_DAYS,
+    keep_per_code: int = ROUTINE_SNAPSHOT_KEEP_PER_CODE,
+    max_rows_filter: int = ROUTINE_SNAPSHOT_MAX_ROWS,
+    batch_size: int = 2000,
+    max_delete: int | None = None,
+) -> int:
+    """通常の日次増分スナップショットの古い世代だけを安全に削除する。
+
+    保護対象（削除しない）:
+    - source IN ('legacy', 'official_document', 'jquants')
+    - basis = 'split_adjusted'（分割・併合調整時）
+    - row_count > max_rows_filter（全履歴再取得・異常修復時）
+    - observed_at >= UTC現在時刻 - retention_days
+    - 各 (code, source, basis) の最新 keep_per_code 件
+    """
+    if retention_days < 1 or keep_per_code < 1:
+        raise ValueError("retention_days and keep_per_code must be >= 1")
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=retention_days)
+    where = [
+        "source IN ('yahoo','normalization')",
+        "basis IN ('provider_observation','raw')",
+        "row_count <= %s",
+    ]
+    params: list = [max_rows_filter]
+    if code is not None:
+        where.append("code=%s")
+        params.append(code)
+    cur.execute(
+        "SELECT id, code, source, basis, observed_at "
+        "FROM price_source_snapshots "
+        f"WHERE {' AND '.join(where)} "
+        "ORDER BY code, source, basis, observed_at DESC, id DESC",
+        params,
+    )
+    rows = cur.fetchall() or []
+    to_delete: list[str] = []
+    seen: dict[tuple[str, str, str], int] = {}
+    for sid, r_code, r_source, r_basis, observed_at in rows:
+        key = (str(r_code), str(r_source), str(r_basis))
+        cnt = seen.get(key, 0)
+        seen[key] = cnt + 1
+        if cnt < keep_per_code:
+            continue
+        if observed_at is not None and observed_at >= cutoff:
+            continue
+        to_delete.append(sid)
+        if max_delete is not None and len(to_delete) >= max_delete:
+            break
+    if not to_delete:
+        return 0
+    deleted = 0
+    for i in range(0, len(to_delete), batch_size):
+        chunk = to_delete[i:i + batch_size]
+        placeholders = ",".join(["%s"] * len(chunk))
+        cur.execute(
+            f"DELETE FROM price_source_snapshots WHERE id IN ({placeholders})",
+            chunk,
+        )
+        deleted += len(chunk)
+    return deleted
 
 
 def backup_legacy(cur, code: str) -> None:

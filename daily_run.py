@@ -760,6 +760,26 @@ def run(
             _log("daily_report", "failed", error=str(e))
             critical_failures.append(f"daily_report: {e}")
 
+    # ストレージ容量の軽量監視（無料枠 5.00 GiB 超過の予兆を早期検知する）
+    if not rankings_only:
+        try:
+            from db_storage_maintenance import check_storage_budget
+            storage = check_storage_budget()
+            print(
+                f"\n[容量監視] status={storage['status']} "
+                f"logical={storage['logical_gib']:.2f}GiB "
+                f"est_physical={storage['estimated_physical_gib']:.2f}GiB "
+                f"lob={storage['lob_est_mb']}"
+            )
+            if storage["status"] != "ok":
+                print(
+                    f"  [WARNING] TiDB容量が閾値を超過しています ({storage['status']}): "
+                    f"est_physical={storage['estimated_physical_gib']:.2f}GiB"
+                )
+            _log("storage_audit", "done", int(storage["logical_gib"] * 1024))
+        except Exception as e:
+            print(f"  [容量監視] 取得スキップ: {e}")
+
     elapsed = (datetime.now() - start).total_seconds()
     print(f"\n{'='*50}")
     print(f"完了: {elapsed:.1f}秒")

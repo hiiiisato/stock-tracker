@@ -422,6 +422,32 @@ def _compute_snapshot(D, prices, annuals, quarters, divs, shares, nk, market, re
     return rows
 
 
+def _normalize_compare_value(val):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, (int, float)):
+        return round(float(val), 4)
+    try:
+        from decimal import Decimal
+        if isinstance(val, Decimal):
+            return round(float(val), 4)
+    except Exception:
+        pass
+    return val
+
+
+def _history_row_changed(old_row, new_row) -> bool:
+    """price_stats_history の既存行と新規計算行を比較し、実質的な変化があるか返す。"""
+    if len(old_row) != len(new_row):
+        return True
+    for old_val, new_val in zip(old_row, new_row):
+        if _normalize_compare_value(old_val) != _normalize_compare_value(new_val):
+            return True
+    return False
+
+
 def run(backfill=False, weeks=None, latest_only=False):
     _ensure_table()
     print("=== 週次スナップショット計算 ===")
@@ -478,33 +504,63 @@ def run(backfill=False, weeks=None, latest_only=False):
 
     total = 0
     for i, D in enumerate(snap_dates):
-        target_prices = (
-            prices if backfill or D in formula_rebuild_dates or D >= recent_start
-            else historical_prices
+        is_partial_historical = (
+            not backfill and D not in formula_rebuild_dates and D < recent_start
         )
-        rows = _compute_snapshot(D, target_prices, annuals, quarters, divs, shares, nk, market,revisions)
+        target_prices = (
+            historical_prices if is_partial_historical else prices
+        )
+        rows = _compute_snapshot(D, target_prices, annuals, quarters, divs, shares, nk, market, revisions)
         if rows:
             conn = get_conn(); cur = conn.cursor()
             try:
+                should_publish = True
+                if is_partial_historical:
+                    # 部分再計算対象コードの既存行と比較し、変化が無い過去週は
+                    # 全銘柄のスクリーニング再シリアライズ・再保存を省略する。
+                    column_sql = ", ".join("`" + c + "`" for c in HISTORY_COLS)
+                    target_codes = [str(r[0]) for r in rows]
+                    placeholders = ",".join(["%s"] * len(target_codes))
+                    cur.execute(
+                        f"SELECT {column_sql} FROM price_stats_history "
+                        f"WHERE snapshot_date=%s AND code IN ({placeholders})",
+                        [D, *target_codes],
+                    )
+                    existing_by_code = {str(r[0]): r for r in cur.fetchall()}
+                    changed = False
+                    for r in rows:
+                        old = existing_by_code.get(str(r[0]))
+                        if old is None or _history_row_changed(old, r):
+                            changed = True
+                            break
+                    if not changed:
+                        cur.execute(
+                            "SELECT 1 FROM screening_snapshots "
+                            "WHERE status='ready' AND snapshot_date=%s LIMIT 1",
+                            (D,),
+                        )
+                        should_publish = cur.fetchone() is None
+
                 bulk_upsert(cur, "price_stats_history", HISTORY_COLS, rows,
                             update_cols=[c for c in HISTORY_COLS if c not in ("code", "snapshot_date")])
 
-                # 部分再計算時も既存行と合わせた全コードがそろってから、
-                # 現在画面とバックテスト共通の完成版を公開する。
-                column_sql = ", ".join("`" + c + "`" for c in HISTORY_COLS)
-                cur.execute(
-                    f"SELECT {column_sql} FROM price_stats_history_current WHERE snapshot_date=%s",
-                    (D,),
-                )
-                complete_rows = cur.fetchall()
-                from screening_snapshot import publish_snapshot, serialize_history_rows
-                stocks = serialize_history_rows(
-                    cur,
-                    complete_rows,
-                    HISTORY_COLS,
-                    include_current_supplement=(D == end),
-                )
-                publish_snapshot(cur, D, stocks)
+                if should_publish:
+                    # 部分再計算時も既存行と合わせた全コードがそろってから、
+                    # 現在画面とバックテスト共通の完成版を公開する。
+                    column_sql = ", ".join("`" + c + "`" for c in HISTORY_COLS)
+                    cur.execute(
+                        f"SELECT {column_sql} FROM price_stats_history_current WHERE snapshot_date=%s",
+                        (D,),
+                    )
+                    complete_rows = cur.fetchall()
+                    from screening_snapshot import publish_snapshot, serialize_history_rows
+                    stocks = serialize_history_rows(
+                        cur,
+                        complete_rows,
+                        HISTORY_COLS,
+                        include_current_supplement=(D == end),
+                    )
+                    publish_snapshot(cur, D, stocks)
                 conn.commit()
             except Exception:
                 conn.rollback()

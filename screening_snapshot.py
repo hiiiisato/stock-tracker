@@ -307,8 +307,72 @@ def _quality(stocks: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def publish_snapshot(cur, snapshot_date: date, stocks: Sequence[dict[str, Any]]) -> str:
-    """完成済みpayloadを1行で保存し、途中状態を公開しない。"""
+DEFAULT_KEEP_VERSIONS = 2
+
+
+def prune_snapshot_versions(
+    cur,
+    snapshot_date: date | None = None,
+    *,
+    keep_versions: int = DEFAULT_KEEP_VERSIONS,
+    exclude_id: str | None = None,
+) -> int:
+    """各snapshot_dateのready版を最新keep_versions世代に制限し、古い世代を削除する。"""
+    if keep_versions < 0:
+        raise ValueError("keep_versions must be >= 0")
+    if not hasattr(cur, "fetchall"):
+        return 0
+    if snapshot_date is not None:
+        cur.execute("""
+            SELECT snapshot_id, snapshot_date
+            FROM screening_snapshots
+            WHERE status='ready' AND snapshot_date=%s
+            ORDER BY published_at DESC, created_at DESC, snapshot_id DESC
+        """, (snapshot_date,))
+    else:
+        cur.execute("""
+            SELECT snapshot_id, snapshot_date
+            FROM screening_snapshots
+            WHERE status='ready'
+            ORDER BY snapshot_date ASC, published_at DESC, created_at DESC, snapshot_id DESC
+        """)
+    rows = cur.fetchall() or []
+    to_delete: list[str] = []
+    seen_per_date: dict[date, int] = {}
+    for sid, sdate in rows:
+        if exclude_id is not None and sid == exclude_id:
+            continue
+        count = seen_per_date.get(sdate, 0)
+        if count < keep_versions:
+            seen_per_date[sdate] = count + 1
+        else:
+            to_delete.append(sid)
+    if not to_delete:
+        return 0
+    deleted = 0
+    for i in range(0, len(to_delete), 200):
+        chunk = to_delete[i:i + 200]
+        placeholders = ",".join(["%s"] * len(chunk))
+        cur.execute(
+            f"DELETE FROM screening_snapshots WHERE snapshot_id IN ({placeholders})",
+            chunk,
+        )
+        deleted += len(chunk)
+    return deleted
+
+
+def publish_snapshot(
+    cur,
+    snapshot_date: date,
+    stocks: Sequence[dict[str, Any]],
+    *,
+    keep_versions: int = DEFAULT_KEEP_VERSIONS,
+) -> str:
+    """完成済みpayloadを1行で保存し、途中状態を公開しない。
+
+    同一内容の再保存を禁止し、各snapshot_dateの保持世代を最新keep_versions件
+    （既定: 最新＋直前障害復旧用の2世代）に自動制限する。
+    """
     if not stocks:
         raise ValueError("空のスクリーニングスナップショットは公開しない")
     codes = [str(stock.get("code") or "") for stock in stocks]
@@ -342,8 +406,38 @@ def publish_snapshot(cur, snapshot_date: date, stocks: Sequence[dict[str, Any]])
     snapshot_id = hashlib.sha256(
         f"{snapshot_date}:{FINANCIAL_FORMULA_VERSION}:{content_digest}".encode()
     ).hexdigest()
+
+    # 同一日付の最新ready版と完全に同じ内容であれば再保存せず既存版を維持する。
+    cur.execute("""
+        SELECT snapshot_id, content_digest, financial_formula_version
+        FROM screening_snapshots
+        WHERE status='ready' AND snapshot_date=%s
+        ORDER BY published_at DESC, created_at DESC, snapshot_id DESC
+        LIMIT 1
+    """, (snapshot_date,))
+    latest_same_date = cur.fetchone()
+    if (
+        latest_same_date
+        and latest_same_date[0] == snapshot_id
+        and latest_same_date[1] == content_digest
+        and latest_same_date[2] == FINANCIAL_FORMULA_VERSION
+    ):
+        prune_snapshot_versions(cur, snapshot_date, keep_versions=keep_versions)
+        return snapshot_id
+
     quality_json = json.dumps(quality, ensure_ascii=False, sort_keys=True)
     compressed_payload = zlib.compress(payload_json, level=9)
+
+    # 新規版の直前に、同一日付の既存世代を keep_versions - 1 件（既定1件＝直前復旧用）
+    # だけ残して古い世代を整理し、同一トランザクションで原子的INSERTする。
+    if keep_versions < 1:
+        raise ValueError("keep_versions must be >= 1")
+    prune_snapshot_versions(
+        cur,
+        snapshot_date,
+        keep_versions=keep_versions - 1,
+        exclude_id=snapshot_id,
+    )
 
     cur.execute("""
         INSERT INTO screening_snapshots
